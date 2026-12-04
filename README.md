@@ -1,5 +1,7 @@
 # lean-pqc
 
+> **Status: In Development** -- APIs may change. Use for testing and devnet experimentation.
+
 Formally verified post-quantum cryptographic signature verification for Solana, written in Lean 4.
 
 Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms.
@@ -61,6 +63,32 @@ Both hash-based schemes can be verified on-chain today:
 - Both fit in a single transaction (1.4M CU budget)
 
 The pattern: a Solana program holds funds in a PDA. Withdrawals require a valid post-quantum signature verified on-chain. No protocol changes needed.
+
+## JavaScript Library
+
+```
+npm install @oryxonchain/lean-pqc --registry=https://npm.pkg.github.com
+```
+
+```typescript
+import { lamport, winternitz } from '@oryxonchain/lean-pqc'
+
+// Generate keys (use generatePrivateKeyFromSeed for deterministic testing)
+const sk = lamport.generatePrivateKey()
+const pk = lamport.derivePublicKey(sk)
+
+// Sign and verify
+const msg = new Uint8Array([1, 2, 3])
+const sig = lamport.sign(sk, msg)
+lamport.verify(pk, sig, msg) // true
+
+// Serialize for on-chain submission
+const sigBytes = lamport.serializeSignature(sig) // 8192 bytes
+```
+
+WOTS+ works the same way with 3.8x smaller signatures (2,144 vs 8,192 bytes).
+
+In development. Use for devnet testing and experimentation.
 
 ## Building
 
