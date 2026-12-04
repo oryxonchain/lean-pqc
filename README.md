@@ -19,7 +19,8 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | Builds, used throughout |
 | `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 7 theorems incl. end-to-end correctness, round-trip tested |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
-| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | In progress: poly arithmetic, not yet testable against real signatures |
+| `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | - | NIST vectors verified |
+| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | SHAKE-256 hashToPoint with rejection sampling, poly arithmetic |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | - | Null-safety + determinism proved |
 | `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved |
 
@@ -34,6 +35,8 @@ PASS: Lamport sign-then-verify succeeded
 PASS: Wrong message correctly rejected
 PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
+PASS: SHAKE-256('', 32) matches NIST vector
+PASS: SHAKE-256('abc', 32) matches NIST vector
 ```
 
 ### Theorems (zero sorry)
@@ -81,7 +84,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] lean-svm dependency integration
 - [x] PqcVault example using lean-svm API
 - [x] Conservation of lamports proof for PqcVault
-- [ ] Falcon-512 SHAKE-256 XOF (currently uses Keccak-256 expansion)
+- [x] Falcon-512 SHAKE-256 XOF with rejection sampling hashToPoint
 - [x] End-to-end correctness proof (`verify_sign_correct`)
 - [ ] On-chain Lamport verification via sol_keccak256 syscall in PqcVault
 - [ ] Multi-scheme multisig (Lamport + WOTS+ + Falcon)

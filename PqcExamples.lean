@@ -1,4 +1,5 @@
 import PqcExamples.KeccakVectors
+import PqcExamples.Shake256Vectors
 import PqcExamples.LamportDemo
 import PqcExamples.WinternitzDemo
 import PqcExamples.LamportRoundTrip

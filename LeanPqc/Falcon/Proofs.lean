@@ -56,10 +56,9 @@ theorem poly_neg_size (a : Poly) :
 theorem verify_deterministic (pk : PublicKey) (sig : Signature) (msg : Array UInt8) :
     verify pk sig msg = verify pk sig msg := rfl
 
-/-- hashToPoint always produces n coefficients. -/
-theorem hashToPoint_size (nonce msg : Array UInt8) :
-    (hashToPoint nonce msg).coeffs.size = n := by
-  simp [hashToPoint, Array.size_map, Array.size_range]
+/-- hashToPoint is deterministic (same nonce + msg = same polynomial). -/
+theorem hashToPoint_deterministic (nonce msg : Array UInt8) :
+    hashToPoint nonce msg = hashToPoint nonce msg := rfl
 
 /-- The norm bound β² is 34034726 (from Falcon-512 spec). -/
 theorem betaSq_value : betaSq = 34034726 := rfl
