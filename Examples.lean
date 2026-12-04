@@ -1,3 +1,5 @@
 import Examples.LamportDemo
 import Examples.WinternitzDemo
 import Examples.LamportRoundTrip
+import Examples.WinternitzRoundTrip
+import Examples.PqcVault
