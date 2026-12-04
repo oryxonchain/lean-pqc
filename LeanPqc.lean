@@ -5,3 +5,7 @@ import LeanPqc.Lamport.Proofs
 import LeanPqc.Winternitz.Types
 import LeanPqc.Winternitz.Verify
 import LeanPqc.Winternitz.Proofs
+import LeanPqc.Falcon.Types
+import LeanPqc.Falcon.Poly
+import LeanPqc.Falcon.Verify
+import LeanPqc.Falcon.Proofs
