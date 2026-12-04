@@ -1,6 +1,6 @@
 name = "lean-pqc"
 version = "0.1.0"
-defaultTargets = ["LeanPqc", "Examples"]
+defaultTargets = ["LeanPqc", "PqcExamples"]
 
 [[require]]
 name = "lean-svm"
@@ -11,4 +11,5 @@ rev = "main"
 name = "LeanPqc"
 
 [[lean_lib]]
-name = "Examples"
+name = "PqcExamples"
+roots = ["PqcExamples"]
