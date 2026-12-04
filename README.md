@@ -17,7 +17,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | Module | What | Sig Size | Status |
 |---|---|---|---|
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | Builds, used throughout |
-| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 5 theorems, round-trip tested |
+| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 7 theorems incl. end-to-end correctness, round-trip tested |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
 | `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | In progress: poly arithmetic, not yet testable against real signatures |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | - | Null-safety + determinism proved |
@@ -38,7 +38,7 @@ PASS: WOTS+ wrong message correctly rejected
 
 ### Theorems (zero sorry)
 
-**Lamport:** `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`, `sign_deterministic`, `derivePublicKey_deterministic`
+**Lamport:** `verify_sign_correct` (verify ∘ sign = true, THE correctness theorem), `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`, `sign_deterministic`, `derivePublicKey_deterministic`
 
 **WOTS+:** `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`, `sign_deterministic`
 
@@ -82,7 +82,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] PqcVault example using lean-svm API
 - [x] Conservation of lamports proof for PqcVault
 - [ ] Falcon-512 SHAKE-256 XOF (currently uses Keccak-256 expansion)
-- [ ] End-to-end correctness proof (verify ∘ sign = true)
+- [x] End-to-end correctness proof (`verify_sign_correct`)
 - [ ] On-chain Lamport verification via sol_keccak256 syscall in PqcVault
 - [ ] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
 - [ ] JavaScript signing library
