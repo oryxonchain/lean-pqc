@@ -11,3 +11,6 @@ import LeanPqc.Falcon.Verify
 import LeanPqc.Falcon.Proofs
 import LeanPqc.Hash.Shake256
 import LeanPqc.Keccak256
+import LeanPqc.Multisig.Types
+import LeanPqc.Multisig.Verify
+import LeanPqc.Multisig.Proofs

@@ -87,7 +87,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] Falcon-512 SHAKE-256 XOF with rejection sampling hashToPoint
 - [x] End-to-end correctness proof (`verify_sign_correct`)
 - [ ] On-chain Lamport verification via sol_keccak256 syscall in PqcVault
-- [ ] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
+- [x] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
 - [ ] JavaScript signing library
 - [ ] Devnet deployment
 
