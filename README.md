@@ -66,11 +66,9 @@ lake build
 
 First build fetches lean-svm (~10 min on the compiler/verify modules). Subsequent builds are incremental.
 
-## lean-svm integration
+## lean-svm
 
-This project imports lean-svm as a Lake dependency. The `PqcVault` example uses the same `SolanaM` monad, `SvmState`, `AccountView`, and proof patterns as lean-svm's own `Examples/Vault.lean`.
-
-The `sysKeccak256` syscall model mirrors `sysSha256` from `LeanSVM.Runtime` exactly: same null-safety checks, same scatter-gather interface, same frame isolation. `sol_keccak256` is a real Solana syscall (`define_syscall!` in Agave) that lean-svm doesn't model yet.
+Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependency. Uses the `SolanaM` monad, `SvmState`, and `AccountView` APIs directly.
 
 ## Roadmap
 
