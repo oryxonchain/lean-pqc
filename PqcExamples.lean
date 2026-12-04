@@ -1,3 +1,4 @@
+import PqcExamples.KeccakVectors
 import PqcExamples.LamportDemo
 import PqcExamples.WinternitzDemo
 import PqcExamples.LamportRoundTrip

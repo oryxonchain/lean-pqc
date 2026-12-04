@@ -1,11 +1,10 @@
 /-
   LeanPqc.Hash.Keccak256
-  Pure, zero-dependency Keccak-256 (FIPS 202 / SHA-3 family) implementation in Lean 4.
-  Used as the hash primitive for Lamport and Winternitz signature schemes.
+  Pure, zero-dependency Keccak-256 (FIPS 202) implementation in Lean 4.
 
-  On-chain, this maps to Solana's `sol_keccak256` syscall.
-  Off-chain, this pure implementation lets us prove properties about the hash
-  without trusting the syscall.
+  State is a flat array of 25 UInt64 lanes.
+  Lane index i corresponds to coordinates (x, y) = (i % 5, i / 5).
+  FIPS 202 section 3.1.2: A[x,y] is at flat index 5*y + x.
 -/
 
 namespace LeanPqc.Hash
@@ -19,71 +18,53 @@ def keccakRC : Array UInt64 := #[
   0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
   0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008]
 
-/-- Rotation offsets for Keccak rho step, flattened 5x5. -/
-def rotOffsets : Array Nat := #[
-   0,  1, 62, 28, 27,
-  36, 44,  6, 55, 20,
-   3, 10, 43, 25, 39,
-  41, 45, 15, 21,  8,
-  18,  2, 61, 56, 14]
+/-- Rho rotation offsets, indexed by flat lane index (x + 5*y). -/
+def rhoOffsets : Array Nat := #[
+   0, 1, 62, 28, 27, 36, 44, 6, 55, 20,
+   3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
+  18, 2, 61, 56, 14]
 
-/-- 64-bit left rotation. -/
+/-- Pi permutation: piLane[i] = source lane for destination lane i.
+    pi: A'[y, 2x+3y mod 5] = A[x, y]
+    dest = (2x+3y)%5 + 5*y... no, dest_x = y, dest_y = (2x+3y)%5
+    dest flat index = dest_x + 5*dest_y = y + 5*((2x+3y)%5)
+    For source flat index i = x + 5*y: x = i%5, y = i/5. -/
+def piLane : Array Nat := #[
+  0, 6, 12, 18, 24, 3, 9, 10, 16, 22,
+  1, 7, 13, 19, 20, 4, 5, 11, 17, 23,
+  2, 8, 14, 15, 21]
+
 @[inline] def rotl64 (x : UInt64) (n : Nat) : UInt64 :=
-  let n' := n % 64
-  (x <<< n'.toUInt64) ||| (x >>> (64 - n').toUInt64)
-
-/-- Index into a flat 5x5 state array. -/
-@[inline] def idx (x y : Nat) : Nat := x * 5 + y
-
-/-- Get element from state at (x, y). -/
-@[inline] def getS (s : Array UInt64) (x y : Nat) : UInt64 :=
-  s.getD (idx x y) 0
-
-/-- Theta step. -/
-def theta (st : Array UInt64) : Array UInt64 :=
-  let c : Array UInt64 := Array.range 5 |>.map fun x =>
-    getS st x 0 ^^^ getS st x 1 ^^^ getS st x 2 ^^^
-    getS st x 3 ^^^ getS st x 4
-  let d : Array UInt64 := Array.range 5 |>.map fun x =>
-    c.getD ((x + 4) % 5) 0 ^^^ rotl64 (c.getD ((x + 1) % 5) 0) 1
-  Array.range 25 |>.map fun i =>
-    let x := i / 5
-    let y := i % 5
-    getS st x y ^^^ d.getD x 0
-
-/-- Rho and Pi steps combined. -/
-def rhoPi (st : Array UInt64) : Array UInt64 :=
-  let init : Array UInt64 := Array.replicate 25 0
-  List.range 5 |>.foldl (fun acc x =>
-    List.range 5 |>.foldl (fun acc2 y =>
-      let newX := y
-      let newY := (2 * x + 3 * y) % 5
-      let rot := rotOffsets.getD (x * 5 + y) 0
-      let val := rotl64 (getS st x y) rot
-      acc2.setIfInBounds (idx newX newY) val
-    ) acc
-  ) init
-
-/-- Chi step. -/
-def chi (st : Array UInt64) : Array UInt64 :=
-  Array.range 25 |>.map fun i =>
-    let x := i / 5
-    let y := i % 5
-    getS st x y ^^^ (~~~(getS st ((x + 1) % 5) y) &&& getS st ((x + 2) % 5) y)
-
-/-- Iota step. -/
-def iota (st : Array UInt64) (rc : UInt64) : Array UInt64 :=
-  st.setIfInBounds 0 (st.getD 0 0 ^^^ rc)
+  if n == 0 then x
+  else (x <<< n.toUInt64) ||| (x >>> (64 - n).toUInt64)
 
 /-- One round of Keccak-f[1600]. -/
 def keccakRound (st : Array UInt64) (rc : UInt64) : Array UInt64 :=
-  iota (chi (rhoPi (theta st))) rc
+  -- θ (theta)
+  let c := Array.range 5 |>.map fun x =>
+    st.getD x 0 ^^^ st.getD (x+5) 0 ^^^ st.getD (x+10) 0 ^^^
+    st.getD (x+15) 0 ^^^ st.getD (x+20) 0
+  let st := Array.range 25 |>.map fun i =>
+    let x := i % 5
+    let d := c.getD ((x+4)%5) 0 ^^^ rotl64 (c.getD ((x+1)%5) 0) 1
+    st.getD i 0 ^^^ d
+  -- ρ (rho) + π (pi)
+  let st2 := Array.range 25 |>.map fun i =>
+    let src := piLane.getD i 0
+    rotl64 (st.getD src 0) (rhoOffsets.getD src 0)
+  -- χ (chi)
+  let st3 := Array.range 25 |>.map fun i =>
+    let x := i % 5
+    let y := i / 5
+    st2.getD i 0 ^^^ (~~~(st2.getD (((x+1)%5) + 5*y) 0) &&& st2.getD (((x+2)%5) + 5*y) 0)
+  -- ι (iota)
+  st3.setIfInBounds 0 (st3.getD 0 0 ^^^ rc)
 
 /-- Full Keccak-f[1600] permutation (24 rounds). -/
 def keccakF (st : Array UInt64) : Array UInt64 :=
   keccakRC.foldl (fun s rc => keccakRound s rc) st
 
-/-- Absorb a single byte into the state at a given byte offset. -/
+/-- Absorb a byte into the state. -/
 def absorbByte (st : Array UInt64) (byteIdx : Nat) (b : UInt8) : Array UInt64 :=
   let laneIdx := byteIdx / 8
   let byteInLane := byteIdx % 8

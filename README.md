@@ -19,22 +19,24 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | Builds, used throughout |
 | `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 5 theorems, round-trip tested |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
-| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | 10 theorems, poly arithmetic |
+| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | In progress: poly arithmetic, not yet testable against real signatures |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | - | Null-safety + determinism proved |
 | `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved |
 
-### Round-trip tests
 
-Both Lamport and WOTS+ run sign-then-verify at `#eval` time during build:
+
+### Build-time tests
 
 ```
+PASS: Keccak-256('') matches known vector
+PASS: Keccak-256('abc') matches known vector
 PASS: Lamport sign-then-verify succeeded
 PASS: Wrong message correctly rejected
 PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
 ```
 
-### Theorems (20 kernel-checked, zero sorry)
+### Theorems (zero sorry)
 
 **Lamport:** `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`, `sign_deterministic`, `derivePublicKey_deterministic`
 
