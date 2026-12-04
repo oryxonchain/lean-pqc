@@ -17,20 +17,23 @@
       Bytes 40+i*64 .. 40+i*64+32:  sig element (preimage)
       Bytes 40+i*64+32 .. 40+i*64+64: pk element (expected hash)
 
-  Security: requires BOTH Ed25519 signer AND valid hash-chain
+  Security: requires BOTH Ed25519 signer AND valid Keccak-256 hash-chain
   signature verification. Even if Ed25519 falls, funds are safe.
 
-  Uses sha256 as the hash syscall (same interface as keccak256).
-  Switches to sol_keccak256 when lean-svm adds the syscall model.
+  Uses our sysKeccak256 model (LeanPqc.Keccak256) which follows the same
+  interface as lean-svm's sysSha256. When lean-svm issue #17 lands,
+  this will use the native sol_keccak256 syscall.
 -/
 import LeanSVM
+import LeanPqc.Keccak256
 
 open LeanSVM
+open LeanPqc (keccak)
 
 namespace PqcExamples.PqcVault
 
 /-- Verify one Lamport signature element on-chain:
-    hash the 32-byte sig element, compare against 32-byte pk element.
+    hash the 32-byte sig element with Keccak-256, compare against 32-byte pk element.
     Uses stackAlloc for zero-heap operation. -/
 def verifyOneElement (ixPtr : Ptr) (sigOffset pkOffset : UInt64) : SolanaM Bool := do
   -- Build slice descriptor for the 32-byte sig element
@@ -39,8 +42,8 @@ def verifyOneElement (ixPtr : Ptr) (sigOffset pkOffset : UInt64) : SolanaM Bool 
   storeU64 sliceDesc 8 32
   -- Allocate 32 bytes for hash result
   let hashBuf ← stackAlloc 32
-  -- Hash sig element (using sha256 until sol_keccak256 lands)
-  let rc ← sha256 sliceDesc 1 hashBuf
+  -- Hash sig element with Keccak-256 (our sysKeccak256 model)
+  let rc ← keccak sliceDesc 1 hashBuf
   SolanaM.require (rc == 0) Err.invalidArgument
   -- Compare hash against pk element
   pubkeyEq hashBuf (ixPtr + pkOffset)
@@ -93,9 +96,7 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   -- 5. Instruction data: amount (8) + msgHash (32) + 8 elements * 64 bytes = 552
   SolanaM.require (ix.len >= 552) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 0
-  -- 6. PQ SIGNATURE VERIFICATION
-  -- Verify 8 hash-chain elements from instruction data
-  -- Each element: hash(sig_preimage) must equal pk_element
+  -- 6. PQ SIGNATURE VERIFICATION via Keccak-256
   let pqValid ← verifyPqSig ix.ptr 40 8
   SolanaM.require pqValid Err.invalidArgument
   -- 7. Execute transfer
