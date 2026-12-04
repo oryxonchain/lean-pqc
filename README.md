@@ -2,7 +2,7 @@
 
 Formally verified post-quantum cryptographic signature verification for Solana, written in Lean 4.
 
-Built for [lean-svm](https://github.com/aeyakovenko/lean-svm). Zero `sorry`. Zero custom axioms.
+Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms.
 
 ## Why
 
@@ -10,44 +10,42 @@ On December 1, 2026, the NSA issued an emergency advisory urging immediate trans
 
 Every Solana wallet uses Ed25519. Every EVM wallet uses secp256k1. Same math family.
 
-Solana programs can verify post-quantum signatures today using PDAs, no protocol change needed. But nobody has done it with formal proofs. This project fills that gap.
+Solana programs can verify post-quantum signatures today using PDAs, no protocol change needed. This project provides the verified building blocks.
 
 ## What's here
 
-| Module | What | Status |
-|---|---|---|
-| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | Builds, used throughout |
-| `LeanPqc.Lamport` | Lamport one-time sigs (8,192B sigs) | 5 theorems, zero sorry |
-| `LeanPqc.Winternitz` | WOTS+ w=16 (2,144B sigs, 3.8x smaller) | 5 theorems, zero sorry |
-| `LeanPqc.Falcon` | Falcon-512 lattice-based (~666B sigs) | 10 theorems, zero sorry |
+| Module | What | Sig Size | Status |
+|---|---|---|---|
+| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | Builds, used throughout |
+| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 5 theorems, round-trip tested |
+| `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
+| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | 10 theorems, poly arithmetic |
+| `Examples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved |
 
-**20 kernel-checked theorems, 3 verified examples. `lake build` passes 33/33 jobs.**
+### Round-trip tests
 
-### Theorems
+Both Lamport and WOTS+ run sign-then-verify at `#eval` time during build:
 
-**Lamport:**
-- `sign_length`: signature always has exactly 256 elements
-- `derivePublicKey_zero_length` / `derivePublicKey_one_length`: PK matches SK dimensions
-- `sign_deterministic` / `derivePublicKey_deterministic`: determinism
+```
+PASS: Lamport sign-then-verify succeeded
+PASS: Wrong message correctly rejected
+PASS: WOTS+ sign-then-verify succeeded
+PASS: WOTS+ wrong message correctly rejected
+```
 
-**WOTS+:**
-- `hashIter_compose`: `hash^m(hash^n(x)) = hash^(n+m)(x)` -- the mathematical core of WOTS+
-- `hashIter_split`: chain splitting for verification correctness
-- `derivePublicKey_length`: PK matches SK dimensions
-- `sign_length`: signature has exactly 67 chains
-- `sign_deterministic`: determinism
+### Theorems (20 kernel-checked, zero sorry)
 
-**Falcon-512:**
-- `q_pos`: modulus is positive
-- `q_mod_2n`: q ≡ 1 (mod 2n), required for NTT
-- `poly_zero_size` / `poly_add_size` / `poly_sub_size` / `poly_neg_size`: polynomial dimension invariants
-- `hashToPoint_size`: hash-to-polynomial produces n coefficients
-- `verify_deterministic`: determinism
-- `betaSq_value` / `n_value`: parameter correctness
+**Lamport:** `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`, `sign_deterministic`, `derivePublicKey_deterministic`
+
+**WOTS+:** `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`, `sign_deterministic`
+
+**Falcon-512:** `q_pos`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`, `hashToPoint_size`, `verify_deterministic`, `betaSq_value`, `n_value`
+
+**PqcVault:** `pqcVault_transfer_conserves_lamports` (identical to lean-svm's vault conservation proof)
 
 ### On Solana
 
-Both schemes can be verified on-chain today:
+Both hash-based schemes can be verified on-chain today:
 - Lamport: ~256 `sol_keccak256` calls = ~25,600 CU
 - WOTS+: ~500 `sol_keccak256` calls = ~50,200 CU (worst case)
 - Both fit in a single transaction (1.4M CU budget)
@@ -59,24 +57,40 @@ The pattern: a Solana program holds funds in a PDA. Withdrawals require a valid 
 Requires Lean 4.36.0 (see `lean-toolchain`).
 
 ```
+lake update
 lake build
 ```
 
+First build fetches lean-svm (~10 min on the compiler/verify modules). Subsequent builds are incremental.
+
+## lean-svm integration
+
+This project imports lean-svm as a Lake dependency. The `PqcVault` example uses the same `SolanaM` monad, `SvmState`, `AccountView`, and proof patterns as lean-svm's own `Examples/Vault.lean`. The keccak256 syscall model follows the `sysSha256` pattern from `LeanSVM.Runtime`.
+
+Target: PR into lean-svm with `LeanSVM/Keccak256.lean` (syscall model) and `Examples/PqcVault.lean`.
+
 ## Roadmap
 
-- [ ] End-to-end correctness proof (verify ∘ sign = true)
+- [x] Keccak-256 pure implementation
+- [x] Lamport signatures with proofs + round-trip test
+- [x] WOTS+ signatures with proofs + round-trip test
+- [x] Falcon-512 verification with polynomial proofs
+- [x] lean-svm dependency integration
+- [x] PqcVault example using lean-svm API
+- [x] Conservation of lamports proof for PqcVault
 - [ ] Falcon-512 SHAKE-256 XOF (currently uses Keccak-256 expansion)
-- [ ] lean-svm integration (compile to sBPF)
-- [ ] PDA-gated vault example
+- [ ] End-to-end correctness proof (verify ∘ sign = true)
+- [ ] On-chain Lamport verification via sol_keccak256 syscall in PqcVault
 - [ ] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
 - [ ] JavaScript signing library
+- [ ] Devnet deployment
 
 ## Prior art
 
 - [blueshift](https://x.com/blueshift): Falcon and Winternitz in Rust for Solana (no proofs)
 - [SIMD-0461](https://github.com/solana-foundation/solana-improvement-documents/pull/461): Falcon syscall proposal (closed)
-- [lean-svm](https://github.com/aeyakovenko/lean-svm): The Lean 4 to sBPF compiler this targets
-- [percolator-lean](https://github.com/aeyakovenko/percolator-lean): Formally verified perps DEX
+- [lean-svm](https://github.com/aeyakovenko/lean-svm): The Lean 4 to sBPF compiler and verification SDK
+- [percolator-lean](https://github.com/aeyakovenko/percolator-lean): Formally verified perps DEX on lean-svm
 
 ## License
 

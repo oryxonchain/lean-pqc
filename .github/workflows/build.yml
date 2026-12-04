@@ -1,0 +1,42 @@
+name: Build & Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan
+        run: |
+          curl https://elan.github.io/elan/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: Cache Lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .lake
+            ~/.elan/toolchains
+          key: lean-pqc-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}
+          restore-keys: lean-pqc-
+
+      - name: Fetch dependencies
+        run: lake update
+
+      - name: Build all
+        run: lake build
+
+      - name: Verify zero sorry
+        run: |
+          if grep -rn "sorry" LeanPqc/ Examples/ --include="*.lean"; then
+            echo "FAIL: found sorry in source"
+            exit 1
+          else
+            echo "PASS: zero sorry"
+          fi
