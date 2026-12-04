@@ -19,8 +19,9 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | Builds, used throughout |
 | `LeanPqc.Lamport` | Lamport one-time sigs (8,192B sigs) | 5 theorems, zero sorry |
 | `LeanPqc.Winternitz` | WOTS+ w=16 (2,144B sigs, 3.8x smaller) | 5 theorems, zero sorry |
+| `LeanPqc.Falcon` | Falcon-512 lattice-based (~666B sigs) | 10 theorems, zero sorry |
 
-**10 kernel-checked theorems, 3 verified examples. `lake build` passes 25/25 jobs.**
+**20 kernel-checked theorems, 3 verified examples. `lake build` passes 33/33 jobs.**
 
 ### Theorems
 
@@ -35,6 +36,14 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 - `derivePublicKey_length`: PK matches SK dimensions
 - `sign_length`: signature has exactly 67 chains
 - `sign_deterministic`: determinism
+
+**Falcon-512:**
+- `q_pos`: modulus is positive
+- `q_mod_2n`: q ≡ 1 (mod 2n), required for NTT
+- `poly_zero_size` / `poly_add_size` / `poly_sub_size` / `poly_neg_size`: polynomial dimension invariants
+- `hashToPoint_size`: hash-to-polynomial produces n coefficients
+- `verify_deterministic`: determinism
+- `betaSq_value` / `n_value`: parameter correctness
 
 ### On Solana
 
@@ -56,7 +65,7 @@ lake build
 ## Roadmap
 
 - [ ] End-to-end correctness proof (verify ∘ sign = true)
-- [ ] Falcon-512 verification (lattice-based, NIST standard)
+- [ ] Falcon-512 SHAKE-256 XOF (currently uses Keccak-256 expansion)
 - [ ] lean-svm integration (compile to sBPF)
 - [ ] PDA-gated vault example
 - [ ] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
