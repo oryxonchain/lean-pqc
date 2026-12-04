@@ -1,0 +1,19 @@
+{
+  "name": "lean-pqc",
+  "version": "0.1.0",
+  "description": "Post-quantum signature key generation, signing, and verification for Solana",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test test/"
+  },
+  "keywords": ["solana", "post-quantum", "lamport", "winternitz", "cryptography"],
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  },
+  "dependencies": {
+    "js-sha3": "^0.9.3"
+  }
+}

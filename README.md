@@ -88,7 +88,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] End-to-end correctness proof (`verify_sign_correct`)
 - [ ] On-chain Lamport verification via sol_keccak256 syscall in PqcVault
 - [x] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
-- [ ] JavaScript signing library
+- [x] JavaScript signing library (Lamport + WOTS+ key gen, sign, verify, serialize)
 - [ ] Devnet deployment
 
 ## Prior art
