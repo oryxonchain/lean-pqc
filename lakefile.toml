@@ -2,6 +2,11 @@ name = "lean-pqc"
 version = "0.1.0"
 defaultTargets = ["LeanPqc", "Examples"]
 
+[[require]]
+name = "lean-svm"
+git = "https://github.com/aeyakovenko/lean-svm.git"
+rev = "main"
+
 [[lean_lib]]
 name = "LeanPqc"
 
