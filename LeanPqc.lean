@@ -9,3 +9,4 @@ import LeanPqc.Falcon.Types
 import LeanPqc.Falcon.Poly
 import LeanPqc.Falcon.Verify
 import LeanPqc.Falcon.Proofs
+import LeanPqc.Keccak256
