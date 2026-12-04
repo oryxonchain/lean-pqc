@@ -101,3 +101,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 ## License
 
 Apache-2.0
+
+## Support
+
+6UAfpWxmzmGqaFn6fswKKQtVua7PpCzZ9a9cAC8uwnKZ
