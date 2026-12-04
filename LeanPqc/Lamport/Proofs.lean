@@ -6,6 +6,7 @@
     verify (derivePublicKey sk) (sign sk msg) msg = true
 
   Honestly generated signatures always verify against the derived public key.
+  Requires sk.zero.size ≥ 256 and sk.one.size ≥ 256 (any correctly generated key).
 -/
 
 import LeanPqc.Lamport.Types
@@ -38,20 +39,17 @@ private theorem array_all_true_of_getD {f : Nat → Bool} {n : Nat}
 
 /-! ### Structural Properties -/
 
-theorem sign_deterministic (sk : PrivateKey) (msg : Array UInt8) :
-    sign sk msg = sign sk msg := rfl
-
-theorem derivePublicKey_deterministic (sk : PrivateKey) :
-    derivePublicKey sk = derivePublicKey sk := rfl
-
+/-- Public key zero-chain preserves dimension. -/
 theorem derivePublicKey_zero_length (sk : PrivateKey) :
     (derivePublicKey sk).zero.size = sk.zero.size := by
   simp [derivePublicKey, Array.size_map]
 
+/-- Public key one-chain preserves dimension. -/
 theorem derivePublicKey_one_length (sk : PrivateKey) :
     (derivePublicKey sk).one.size = sk.one.size := by
   simp [derivePublicKey, Array.size_map]
 
+/-- Signature always has exactly 256 elements. -/
 theorem sign_length (sk : PrivateKey) (msg : Array UInt8) :
     (sign sk msg).elements.size = 256 := by
   simp [sign, Array.size_map, Array.size_range]

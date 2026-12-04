@@ -44,8 +44,4 @@ theorem sysKeccak256_null_safe (valsPtr valsLen : UInt64) (s : SvmState) :
     sysKeccak256 valsPtr valsLen 0 s = .ok 1 s := by
   simp [sysKeccak256]
 
-/-- **THEOREM**: sysKeccak256 is deterministic. -/
-theorem sysKeccak256_deterministic (valsPtr valsLen resultPtr : UInt64) (s : SvmState) :
-    sysKeccak256 valsPtr valsLen resultPtr s = sysKeccak256 valsPtr valsLen resultPtr s := rfl
-
 end LeanPqc

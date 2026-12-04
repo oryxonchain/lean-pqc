@@ -14,8 +14,6 @@ namespace LeanPqc.Winternitz
 
 open LeanPqc.Hash
 
-/-! ### Hash Chain Composition -/
-
 /-- Fundamental: iterated hashing composes additively.
     This is THE core property that makes WOTS+ work. -/
 theorem hashIter_compose (x : Array UInt8) (m n : Nat) :
@@ -31,8 +29,6 @@ theorem hashIter_split (x : Array UInt8) (d r : Nat) (h : d + r = w - 1) :
     hashIter (hashIter x d) r = hashIter x (w - 1) := by
   rw [hashIter_compose, h]
 
-/-! ### Structural Properties -/
-
 /-- Public key has same number of chains as private key. -/
 theorem derivePublicKey_length (sk : PrivateKey) :
     (derivePublicKey sk).chains.size = sk.chains.size := by
@@ -42,9 +38,5 @@ theorem derivePublicKey_length (sk : PrivateKey) :
 theorem sign_length (sk : PrivateKey) (msg : Array UInt8) :
     (sign sk msg).chains.size = totalChains := by
   simp [sign, Array.size_map, Array.size_range]
-
-/-- Signing is deterministic. -/
-theorem sign_deterministic (sk : PrivateKey) (msg : Array UInt8) :
-    sign sk msg = sign sk msg := rfl
 
 end LeanPqc.Winternitz

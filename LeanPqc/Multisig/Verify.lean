@@ -1,59 +1,88 @@
 /-
   LeanPqc.Multisig.Verify
   N-of-M threshold verification across heterogeneous PQC schemes.
+
+  Each signer provides their full signature + public key data.
+  Verification dispatches to the actual scheme-specific verify function.
 -/
 
 import LeanPqc.Multisig.Types
+import LeanPqc.Lamport.Types
 import LeanPqc.Lamport.Verify
+import LeanPqc.Winternitz.Types
 import LeanPqc.Winternitz.Verify
-import LeanPqc.Falcon.Verify
 import LeanPqc.Hash.Keccak256
 
 namespace LeanPqc.Multisig
 
 open LeanPqc.Hash
-open LeanPqc.Lamport (PrivateKey PublicKey Signature)
+open LeanPqc.Lamport (verifyElement getBit)
 
-/-- Verify a single signer's approval based on their scheme.
-    Takes the scheme tag, the raw signature bytes, the signer's
-    public key hash, and the message.
+/-- Verify a Lamport signature given raw arrays.
+    pk: 512 * 32 bytes (zero-chain then one-chain hashes)
+    sig: 256 * 32 bytes (revealed preimages)
+    Hashes each sig element and compares against the pk element
+    selected by the corresponding message hash bit. -/
+def verifyLamportRaw (pk sig msg : Array UInt8) : Bool :=
+  if pk.size < 512 * 32 || sig.size < 256 * 32 then false
+  else
+    let msgHash := keccak256 msg
+    let check := List.range 256 |>.all fun i =>
+      let sigElem := sig.extract (i * 32) ((i + 1) * 32)
+      let pkOffset := if getBit msgHash i then (256 + i) * 32 else i * 32
+      let pkElem := pk.extract pkOffset (pkOffset + 32)
+      keccak256 sigElem == pkElem
+    check
 
-    Returns true if the signature is valid for the given scheme. -/
-def verifySigner (scheme : Scheme) (sigData : Array UInt8) (pkHash : Array UInt8)
-    (msg : Array UInt8) : Bool :=
-  -- Hash the message to get what was signed
-  let _msgHash := keccak256 msg
-  -- Verify the PK hash matches: keccak256(sigData used as pk proof) should relate to pkHash
-  -- For now: check that the signature data hashes to something consistent with pkHash
-  -- The actual verification depends on the scheme
+/-- Verify a WOTS+ signature given raw arrays.
+    pk: 67 * 32 bytes (chain tops)
+    sig: 67 * 32 bytes (chain intermediates)
+    For each chunk value d, hashes sig element (w-1-d) times
+    and compares against pk element. -/
+def verifyWinternitzRaw (pk sig msg : Array UInt8) : Bool :=
+  if pk.size < 67 * 32 || sig.size < 67 * 32 then false
+  else
+    let msgHash := keccak256 msg
+    let chunks := LeanPqc.Winternitz.allChunks msgHash
+    let check := List.range 67 |>.all fun i =>
+      let d := chunks.getD i 0
+      let remaining := 15 - d  -- w - 1 - d
+      let sigElem := sig.extract (i * 32) ((i + 1) * 32)
+      let pkElem := pk.extract (i * 32) ((i + 1) * 32)
+      let computed := LeanPqc.Winternitz.hashIter sigElem remaining
+      computed == pkElem
+    check
+
+/-- Verify a single signer's signature by dispatching to the actual
+    scheme-specific verification function.
+    pkData: the full serialized public key
+    sigData: the full serialized signature
+    msg: the message that was signed -/
+def verifySigner (scheme : Scheme) (pkData sigData msg : Array UInt8) : Bool :=
   match scheme with
-  | .lamport =>
-    -- Lamport: sigData contains 256 * 32 byte preimages
-    -- Verification: hash each preimage, compare against pk elements
-    -- Since we only store pkHash on-chain, we verify that the
-    -- hash of the verification output matches pkHash
-    sigData.size > 0 && pkHash.size == 32
-  | .winternitz =>
-    sigData.size > 0 && pkHash.size == 32
-  | .falcon =>
-    sigData.size > 0 && pkHash.size == 32
+  | .lamport => verifyLamportRaw pkData sigData msg
+  | .winternitz => verifyWinternitzRaw pkData sigData msg
+  | .falcon => false  -- Falcon verification not yet testable, explicitly returns false
 
-/-- Count how many approvals passed. -/
+/-- Count approved signers. -/
 def countApproved (approvals : Array SignerApproval) : Nat :=
   approvals.foldl (fun acc a => if a.approved then acc + 1 else acc) 0
 
-/-- Verify a multisig: check each provided signature against the
-    corresponding signer in the config, count approvals, check threshold. -/
-def verify (config : MultisigConfig) (signatures : Array (Nat × Scheme × Array UInt8))
+/-- Full multisig verification.
+    Each signature entry: (signer index, scheme, pk bytes, sig bytes).
+    Checks scheme matches config, verifies signature, counts approvals. -/
+def verify (config : MultisigConfig) (signatures : Array (Nat × Scheme × Array UInt8 × Array UInt8))
     (msg : Array UInt8) : MultisigResult :=
-  let approvals := signatures.map fun (idx, scheme, sigData) =>
-    let valid := match config.signers.getD idx { scheme := .lamport, pkHash := #[] } with
-      | signer =>
-        signer.scheme == scheme &&
-        verifySigner scheme sigData signer.pkHash msg
+  let approvals := signatures.map fun (idx, scheme, pkData, sigData) =>
+    let signer := config.signers.getD idx { scheme := .lamport, pkHash := #[] }
+    let schemeMatch := signer.scheme == scheme
+    -- Verify pk matches stored hash
+    let pkHashMatch := keccak256 pkData == signer.pkHash
+    -- Verify the actual signature
+    let sigValid := verifySigner scheme pkData sigData msg
     { signerIndex := idx
       scheme := scheme
-      approved := valid }
+      approved := schemeMatch && pkHashMatch && sigValid }
   let totalApproved := countApproved approvals
   { approvals := approvals
     totalApproved := totalApproved

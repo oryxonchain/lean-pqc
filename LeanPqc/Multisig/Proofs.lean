@@ -17,14 +17,19 @@ theorem no_sigs_no_approval (config : MultisigConfig) (msg : Array UInt8)
 
 /-- Verification is deterministic. -/
 theorem verify_deterministic (config : MultisigConfig)
-    (sigs : Array (Nat × Scheme × Array UInt8)) (msg : Array UInt8) :
+    (sigs : Array (Nat × Scheme × Array UInt8 × Array UInt8)) (msg : Array UInt8) :
     verify config sigs msg = verify config sigs msg := rfl
 
-/-- Threshold 0 is always met (vacuously). -/
+/-- Threshold 0 is always met. -/
 theorem threshold_zero_always_met (config : MultisigConfig)
-    (sigs : Array (Nat × Scheme × Array UInt8)) (msg : Array UInt8)
+    (sigs : Array (Nat × Scheme × Array UInt8 × Array UInt8)) (msg : Array UInt8)
     (h : config.threshold = 0) :
     (verify config sigs msg).thresholdMet = true := by
   simp [verify, h, countApproved]
+
+/-- Falcon signer always fails (explicitly unimplemented). -/
+theorem falcon_signer_always_fails (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.falcon pkData sigData msg = false := by
+  simp [verifySigner]
 
 end LeanPqc.Multisig

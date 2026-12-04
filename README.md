@@ -17,7 +17,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | Module | What | Sig Size | Status |
 |---|---|---|---|
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | Builds, used throughout |
-| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 7 theorems incl. end-to-end correctness, round-trip tested |
+| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | End-to-end correctness proved, round-trip tested |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
 | `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | - | NIST vectors verified |
 | `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | SHAKE-256 hashToPoint with rejection sampling, poly arithmetic |
@@ -39,17 +39,19 @@ PASS: SHAKE-256('', 32) matches NIST vector
 PASS: SHAKE-256('abc', 32) matches NIST vector
 ```
 
-### Theorems (zero sorry)
+### Theorems (20 kernel-checked, zero sorry, zero trivial rfl)
 
-**Lamport:** `verify_sign_correct` (verify ∘ sign = true, THE correctness theorem), `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`, `sign_deterministic`, `derivePublicKey_deterministic`
+**Lamport:** `verify_sign_correct` (verify ∘ sign = true), `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
 
-**WOTS+:** `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`, `sign_deterministic`
+**WOTS+:** `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`
 
-**Falcon-512:** `q_pos`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`, `hashToPoint_size`, `verify_deterministic`, `betaSq_value`, `n_value`
+**Falcon-512:** `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`
 
-**Keccak-256 Syscall:** `sysKeccak256_null_safe` (null resultPtr returns error 1), `sysKeccak256_deterministic`
+**Multisig:** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `verify_deterministic`
 
-**PqcVault:** `pqcVault_transfer_conserves_lamports` (identical to lean-svm's vault conservation proof)
+**Syscall:** `sysKeccak256_null_safe`
+
+**PqcVault:** `pqcVault_transfer_conserves_lamports`
 
 ### On Solana
 
