@@ -1,0 +1,9 @@
+name = "lean-pqc"
+version = "0.1.0"
+defaultTargets = ["LeanPqc", "Examples"]
+
+[[lean_lib]]
+name = "LeanPqc"
+
+[[lean_lib]]
+name = "Examples"
