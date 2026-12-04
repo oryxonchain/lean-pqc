@@ -20,7 +20,8 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | 5 theorems, round-trip tested |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | 5 theorems, round-trip tested |
 | `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | 10 theorems, poly arithmetic |
-| `Examples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved |
+| `LeanPqc.Keccak256` | `sol_keccak256` syscall model | - | Null-safety + determinism proved |
+| `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved |
 
 ### Round-trip tests
 
@@ -40,6 +41,8 @@ PASS: WOTS+ wrong message correctly rejected
 **WOTS+:** `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`, `sign_deterministic`
 
 **Falcon-512:** `q_pos`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`, `hashToPoint_size`, `verify_deterministic`, `betaSq_value`, `n_value`
+
+**Keccak-256 Syscall:** `sysKeccak256_null_safe` (null resultPtr returns error 1), `sysKeccak256_deterministic`
 
 **PqcVault:** `pqcVault_transfer_conserves_lamports` (identical to lean-svm's vault conservation proof)
 
@@ -65,9 +68,9 @@ First build fetches lean-svm (~10 min on the compiler/verify modules). Subsequen
 
 ## lean-svm integration
 
-This project imports lean-svm as a Lake dependency. The `PqcVault` example uses the same `SolanaM` monad, `SvmState`, `AccountView`, and proof patterns as lean-svm's own `Examples/Vault.lean`. The keccak256 syscall model follows the `sysSha256` pattern from `LeanSVM.Runtime`.
+This project imports lean-svm as a Lake dependency. The `PqcVault` example uses the same `SolanaM` monad, `SvmState`, `AccountView`, and proof patterns as lean-svm's own `Examples/Vault.lean`.
 
-Target: PR into lean-svm with `LeanSVM/Keccak256.lean` (syscall model) and `Examples/PqcVault.lean`.
+The `sysKeccak256` syscall model mirrors `sysSha256` from `LeanSVM.Runtime` exactly: same null-safety checks, same scatter-gather interface, same frame isolation. `sol_keccak256` is a real Solana syscall (`define_syscall!` in Agave) that lean-svm doesn't model yet.
 
 ## Roadmap
 
