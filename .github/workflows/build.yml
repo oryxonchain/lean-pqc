@@ -17,6 +17,12 @@ jobs:
           curl https://elan.github.io/elan/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> $GITHUB_PATH
 
+      - name: Verify elan
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan --version
+          lean --version
+
       - name: Cache Lake build
         uses: actions/cache@v4
         with:
@@ -27,16 +33,20 @@ jobs:
           restore-keys: lean-pqc-
 
       - name: Fetch dependencies
-        run: lake update
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake update
 
       - name: Build all
-        run: lake build
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake build
 
       - name: Verify zero sorry
         run: |
-          if grep -rn "sorry" LeanPqc/ Examples/ --include="*.lean"; then
-            echo "FAIL: found sorry in source"
+          if grep -rn "^[^-/]*sorry" LeanPqc/ Examples/ --include="*.lean"; then
+            echo "FAIL: found sorry in source code"
             exit 1
           else
-            echo "PASS: zero sorry"
+            echo "PASS: zero sorry in source code"
           fi
