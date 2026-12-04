@@ -119,7 +119,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] On-chain Lamport verification via Keccak-256 in PqcVault
 - [x] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
 - [x] JavaScript signing library (Lamport + WOTS+ key gen, sign, verify, serialize)
-- [ ] Devnet deployment
+- [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
 
 ## Prior art
 
