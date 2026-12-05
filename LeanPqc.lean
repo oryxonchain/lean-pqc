@@ -1,4 +1,5 @@
 import LeanPqc.Hash.Keccak256
+import LeanPqc.Hash.Shake128
 import LeanPqc.Hash.Shake256
 import LeanPqc.Lamport.Types
 import LeanPqc.Lamport.Verify
