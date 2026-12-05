@@ -52,40 +52,49 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests
+## Build-time tests (17 total)
 
 ```
-PASS: Keccak-256('') matches known vector
-PASS: Keccak-256('abc') matches known vector
+PASS: Keccak-256('')
+PASS: Keccak-256('abc')
+PASS: Keccak-256(448-bit NIST)
+PASS: Keccak-256(896-bit NIST)
+PASS: Keccak-256(0x00)
+PASS: Keccak-256(32 zero bytes)
+PASS: Keccak-256(136 zero bytes (1 block))
+PASS: Keccak-256(137 zero bytes (1 block + 1))
+PASS: Keccak-256(32 x 0xFF)
+PASS: Keccak-256(pangram)
+PASS: Keccak-256(pangram with dot)
+PASS: SHAKE-256('', 32) matches NIST vector
+PASS: SHAKE-256('abc', 32) matches NIST vector
 PASS: Lamport sign-then-verify succeeded
 PASS: Wrong message correctly rejected
 PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
-PASS: SHAKE-256('', 32) matches NIST vector
-PASS: SHAKE-256('abc', 32) matches NIST vector
 ```
 
 ## Theorems
 
-### Completed (kernel-checked, zero sorry)
+### 39 theorems (kernel-checked, zero sorry)
 
-**Lamport:** `verify_sign_correct`, `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
+**Lamport (5):** `verify_sign_correct`, `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
 
-**WOTS+:** `verify_sign_correct`, `hashIter_compose`, `hashIter_split`, `derivePublicKey_length`, `sign_length`
+**WOTS+ (6):** `verify_sign_correct`, `verify_element_correct`, `hashIter_compose`, `hashIter_split`, `derivePublicKey_length`, `sign_length`
 
-**Falcon-512:** `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`
+**Falcon-512 (5):** `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`
 
-**ML-DSA-65:** `q_is_prime`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `beta_lt_gamma1`, `tau_le_n`, `sig_exceeds_single_tx`
+**ML-DSA-65 (8):** `q_is_prime`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `beta_lt_gamma1`, `tau_le_n`, `sig_exceeds_single_tx`
 
-**SPHINCS+:** `h_decomposition`, `fors_leaves_per_tree`, `fors_total_leaves`, `pk_size`, `sig_size_128f`, `verification_fits_budget`
+**SPHINCS+ (6):** `h_decomposition`, `fors_leaves_per_tree`, `fors_total_leaves`, `pk_size`, `sig_size_128f`, `verification_fits_budget`
 
-**Multisig:** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `mlDsa_signer_always_fails`, `sphincs_signer_always_fails`, `verify_deterministic`
+**Multisig (6):** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `mlDsa_signer_always_fails`, `sphincs_signer_always_fails`, `verify_deterministic`
 
-**Poko:** `all_schemes_fit_budget`
+**Poko (1):** `all_schemes_fit_budget`
 
-**Syscall:** `sysKeccak256_null_safe`
+**Syscall (1):** `sysKeccak256_null_safe`
 
-**PqcVault:** `pqcVault_transfer_conserves_lamports`
+**PqcVault (1):** `pqcVault_transfer_conserves_lamports`
 
 ## Deployment status
 

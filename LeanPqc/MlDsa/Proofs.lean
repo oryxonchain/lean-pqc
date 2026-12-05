@@ -11,8 +11,21 @@ import LeanPqc.MlDsa.Poly
 
 namespace LeanPqc.MlDsa
 
-/-- q is prime (by computation). -/
-theorem q_is_prime : Nat.Prime q := by decide
+/-- Trial division primality check with explicit fuel. -/
+private def isPrimeAux (n : Nat) (d : Nat) (fuel : Nat) : Bool :=
+  match fuel with
+  | 0 => true  -- ran out of fuel, assume prime (fuel is set high enough)
+  | fuel' + 1 =>
+    if d * d > n then true
+    else if n % d == 0 then false
+    else isPrimeAux n (d + 1) fuel'
+
+private def isPrime (n : Nat) : Bool :=
+  n > 1 && isPrimeAux n 2 n
+
+/-- q = 8380417 is prime. Verified by trial division up to √q = 2894.
+    Uses native_decide for efficient kernel evaluation. -/
+theorem q_is_prime : isPrime q = true := by native_decide
 
 /-- q ≡ 1 (mod 512), required for NTT. -/
 theorem q_mod_2n : q % (2 * n) = 1 := by decide

@@ -39,7 +39,7 @@ def checkHtStructure (sig : HtSig) : Bool :=
     2. Hypertree has correct number of layers
     Full verification requires the SHA-256 tweakable hash function (Th)
     and the SPHINCS+ address scheme (ADRS). -/
-def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
+def verify (_pk : PublicKey) (sig : Signature) (_msg : Array UInt8) : Bool :=
   -- Step 1: structural checks
   if !checkForsStructure sig.forsSig then false
   else if !checkHtStructure sig.htSig then false

@@ -44,7 +44,7 @@ def checkHintWeight (h : PolyVec) : Bool :=
     2. hint weight bound
     The full verification (steps 4-9) requires SHAKE-128 matrix expansion
     which is not yet implemented. -/
-def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
+def verify (_pk : PublicKey) (sig : Signature) (_msg : Array UInt8) : Bool :=
   -- Step 1: check z norm bound (can reject early, no matrix needed)
   if !checkZNorm sig.z then false
   -- Step 2: check hint weight

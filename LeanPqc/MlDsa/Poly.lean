@@ -53,10 +53,12 @@ def Poly.mul (a b : Poly) : Poly :=
   ) init
   { coeffs := result }
 
-/-- Infinity norm of a polynomial (centered representation). -/
+/-- Infinity norm of a polynomial (centered representation).
+    Coefficients are in [0, q-1]; those > q/2 are interpreted as negative. -/
 def Poly.infNorm (a : Poly) : Nat :=
   a.coeffs.foldl (fun acc c =>
-    let centered := if c > q / 2 then q - c.toNat else c.toNat
+    let cv := c.toNat
+    let centered := if cv > q / 2 then q - cv else cv
     max acc centered
   ) 0
 
