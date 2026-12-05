@@ -38,16 +38,10 @@ namespace PqcExamples.PqcVault
 /-! ### Configuration -/
 
 /-- Number of Lamport signature elements to verify.
-    **Production MUST use 256** (full 256-bit security) or at minimum 128
-    (128-bit quantum security via Grover's bound).
-
-    This example uses 8 for fast Lean #eval testing. 8 elements = 8 bits
-    of security, which is trivially brute-forceable (256 attempts).
-    DO NOT deploy with numElements < 128. -/
-def numElements : Nat := 8
-
-/-- Production element count. Use this for real deployments. -/
-def numElementsProduction : Nat := 256
+    256 elements = 256-bit classical security, 128-bit quantum (Grover's bound).
+    Each element requires one sol_keccak256 call (~100 CU), totaling ~25,600 CU
+    for full verification. Well within Solana's 1.4M CU transaction budget. -/
+def numElements : Nat := 256
 
 /-- Instruction data size: 8 (amount) + 32 (msgHash) + numElements * 64. -/
 def ixDataSize : Nat := 40 + numElements * 64

@@ -69,7 +69,7 @@ PqcVault builds in Lean 4 and all proofs are kernel-checked. It uses the lean-sv
 
 **PqcVault cannot compile to sBPF and deploy on Solana yet.** The program requires `sol_keccak256`, which lean-svm does not model. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall. Our `sysKeccak256` model follows the identical interface as lean-svm's `sysSha256` and will be a drop-in replacement when the syscall lands.
 
-The PqcVault example currently uses `numElements = 8` for fast `#eval` testing. **Production deployments must use `numElements = 256`** (256-bit security) or at minimum 128 (128-bit quantum security via Grover's bound). 8 elements provides only 8 bits of security and is trivially brute-forceable.
+PqcVault verifies all 256 Lamport signature elements (256-bit classical security, 128-bit quantum via Grover's bound). Each element requires one `sol_keccak256` call (~100 CU), totaling ~25,600 CU for full verification, well within Solana's 1.4M CU transaction budget.
 
 ## JavaScript library
 
