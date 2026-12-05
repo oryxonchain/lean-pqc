@@ -1,0 +1,177 @@
+/-
+  LeanPqc.Sphincs.Hash
+  SHA-256 tweakable hash functions and ADRS for SPHINCS+-SHA2-128f (FIPS 205).
+
+  SPHINCS+ uses "tweakable" hash functions parameterized by a public seed
+  and an address (ADRS). The address encodes the position in the hypertree,
+  FORS tree, or WOTS+ chain, ensuring domain separation.
+
+  For SHA2-128f with n=16:
+    - Th(pk.seed, ADRS, msg) = SHA-256(pk.seed || ADRS || msg)[0..n]
+    - PRF(pk.seed, sk.seed, ADRS) = SHA-256(pk.seed || ADRS || sk.seed)[0..n]
+    - H_msg(R, pk.seed, pk.root, msg) = SHA-256(R || pk.seed || pk.root || msg)
+
+  ADRS is a 32-byte address structure encoding:
+    - layer address (4 bytes)
+    - tree address (12 bytes)
+    - type (4 bytes): 0=WOTS+, 1=WOTS+ pk compression, 2=hash tree, 3=FORS tree, 4=FORS roots, 5=WOTS+ PRF
+    - key pair address / tree height / tree index (remaining bytes)
+-/
+
+import LeanPqc.Sphincs.Types
+import LeanPqc.Hash.Sha256
+
+namespace LeanPqc.Sphincs
+
+open LeanPqc.Hash
+
+/-- ADRS type constants per FIPS 205 Section 11.1. -/
+def adrsWotsHash : UInt8 := 0
+def adrsWotsPk : UInt8 := 1
+def adrsTree : UInt8 := 2
+def adrsForsTree : UInt8 := 3
+def adrsForsRoots : UInt8 := 4
+def adrsWotsPrf : UInt8 := 5
+
+/-- A 32-byte ADRS (address) structure. -/
+structure ADRS where
+  bytes : Array UInt8  -- exactly 32 bytes
+  deriving Repr
+
+/-- Create a zero ADRS. -/
+def ADRS.zero : ADRS := { bytes := Array.replicate 32 (0 : UInt8) }
+
+/-- Set the layer address (bytes 0..3, big-endian). -/
+def ADRS.setLayer (a : ADRS) (layer : Nat) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 0 0 |>.setIfInBounds 1 0
+      |>.setIfInBounds 2 0 |>.setIfInBounds 3 layer.toUInt8 }
+
+/-- Set the type field (bytes 16..19). -/
+def ADRS.setType (a : ADRS) (ty : UInt8) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 16 0 |>.setIfInBounds 17 0
+      |>.setIfInBounds 18 0 |>.setIfInBounds 19 ty }
+
+/-- Set the tree height (byte 24..27 for tree/FORS addresses). -/
+def ADRS.setTreeHeight (a : ADRS) (height : Nat) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 24 0 |>.setIfInBounds 25 0
+      |>.setIfInBounds 26 0 |>.setIfInBounds 27 height.toUInt8 }
+
+/-- Set the tree index (bytes 28..31). -/
+def ADRS.setTreeIndex (a : ADRS) (idx : Nat) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 28 (idx >>> 24).toUInt8
+      |>.setIfInBounds 29 (idx >>> 16).toUInt8
+      |>.setIfInBounds 30 (idx >>> 8).toUInt8
+      |>.setIfInBounds 31 idx.toUInt8 }
+
+/-- Set the key pair address (bytes 20..23). -/
+def ADRS.setKeyPairAddr (a : ADRS) (kp : Nat) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 20 0 |>.setIfInBounds 21 0
+      |>.setIfInBounds 22 0 |>.setIfInBounds 23 kp.toUInt8 }
+
+/-- Set the chain address (bytes 24..27 for WOTS+). -/
+def ADRS.setChainAddr (a : ADRS) (chain : Nat) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 24 0 |>.setIfInBounds 25 0
+      |>.setIfInBounds 26 0 |>.setIfInBounds 27 chain.toUInt8 }
+
+/-- Set the hash address (bytes 28..31 for WOTS+ chain step). -/
+def ADRS.setHashAddr (a : ADRS) (hash : Nat) : ADRS :=
+  ADRS.setTreeIndex a hash
+
+/-! ### Tweakable hash functions -/
+
+/-- Tweakable hash: Th(pk.seed, ADRS, msg) = SHA-256(pk.seed || ADRS || msg)[0..n].
+    Truncated to n=16 bytes for SPHINCS+-SHA2-128f. -/
+def th (pkSeed : Array UInt8) (adrs : ADRS) (msg : Array UInt8) : Array UInt8 :=
+  let digest := sha256 (pkSeed ++ adrs.bytes ++ msg)
+  digest.extract 0 n
+
+/-- PRF for secret value generation. -/
+def prf (pkSeed skSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  let digest := sha256 (pkSeed ++ adrs.bytes ++ skSeed)
+  digest.extract 0 n
+
+/-- Message hash: H_msg(R, pk.seed, pk.root, msg).
+    Produces enough output for FORS message indices. -/
+def hmsg (r pkSeed pkRoot msg : Array UInt8) : Array UInt8 :=
+  sha256 (r ++ pkSeed ++ pkRoot ++ msg)
+
+/-! ### WOTS+ chain (SHA-256 based, internal to SPHINCS+) -/
+
+/-- WOTS+ chain: iterate the tweakable hash `steps` times.
+    chain(x, start, steps, pkSeed, adrs) -/
+def wotsChain (x : Array UInt8) (start steps : Nat) (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  List.range steps |>.foldl (fun val i =>
+    let adrs' := adrs.setHashAddr (start + i)
+    th pkSeed adrs' val
+  ) x
+
+/-- Number of WOTS+ chains: len = len1 + len2.
+    For n=16, w=16: len1 = 2*n/log2(w) = 8, len2 = 3. Total = 11. -/
+def wotsLen1 : Nat := 2 * n / 4  -- 8
+def wotsLen2 : Nat := 3
+def wotsLen : Nat := wotsLen1 + wotsLen2  -- 11
+
+/-- Compute WOTS+ public key from signature.
+    For each chain i, complete the chain from sig[i] at position msg[i] to position w-1. -/
+def wotsPkFromSig (sig : Array (Array UInt8)) (msgDigest : Array Nat) (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  let chains := Array.range wotsLen |>.map fun i =>
+    let steps := w - 1 - msgDigest.getD i 0
+    let adrs' := adrs.setChainAddr i
+    wotsChain (sig.getD i #[]) (msgDigest.getD i 0) steps pkSeed adrs'
+  -- Compress: Th(pkSeed, adrs_pk, chains concatenated)
+  let adrs' := adrs.setType adrsWotsPk
+  let concat := chains.foldl (· ++ ·) #[]
+  th pkSeed adrs' concat
+
+/-! ### Merkle tree computation -/
+
+/-- Compute a Merkle tree root from a leaf and authentication path.
+    Walks up the tree, hashing with the auth path nodes at each level. -/
+def computeRoot (leaf : Array UInt8) (authPath : Array (Array UInt8)) (leafIdx : Nat)
+    (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  let (root, _) := authPath.foldl (fun (node, idx) sibling =>
+    let adrs' := adrs.setTreeHeight (authPath.size - idx) |>.setTreeIndex (leafIdx >>> idx)
+    let parent := if (leafIdx >>> idx) % 2 == 0 then
+      th pkSeed adrs' (node ++ sibling)
+    else
+      th pkSeed adrs' (sibling ++ node)
+    (parent, idx + 1)
+  ) (leaf, 0)
+  root
+
+/-! ### FORS verification -/
+
+/-- Verify one FORS tree: compute leaf from secret value, walk auth path to root. -/
+def forsTreeRoot (leafSecret : Array UInt8) (authPath : Array (Array UInt8))
+    (treeIdx leafIdx : Nat) (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  let adrs' := adrs.setType adrsForsTree |>.setTreeHeight 0 |>.setTreeIndex (treeIdx * (1 <<< forsA) + leafIdx)
+  let leaf := th pkSeed adrs' leafSecret
+  let treeAdrs := adrs.setType adrsForsTree
+  computeRoot leaf authPath leafIdx pkSeed treeAdrs
+
+/-- Compute FORS public key from FORS signature.
+    Hashes all k tree roots together. -/
+def forsPkFromSig (forsSig : ForsSig) (msgIndices : Array Nat) (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
+  let roots := Array.range forsK |>.map fun i =>
+    let (leafSecret, authPath) := forsSig.trees.getD i (#[], #[])
+    let leafIdx := msgIndices.getD i 0
+    forsTreeRoot leafSecret authPath i leafIdx pkSeed adrs
+  let adrs' := adrs.setType adrsForsRoots
+  let concat := roots.foldl (· ++ ·) #[]
+  th pkSeed adrs' concat
+
+/-! ### Message digest to FORS indices -/
+
+/-- Extract k FORS tree indices from message digest.
+    Each index is forsA bits (12 bits for 128f). -/
+def msgToForsIndices (digest : Array UInt8) : Array Nat :=
+  Array.range forsK |>.map fun i =>
+    let bitOffset := i * forsA
+    let byteIdx := bitOffset / 8
+    let bitIdx := bitOffset % 8
+    let lo := (digest.getD byteIdx 0).toNat
+    let hi := (digest.getD (byteIdx + 1) 0).toNat
+    let raw := (lo >>> bitIdx) ||| (hi <<< (8 - bitIdx))
+    raw % (1 <<< forsA)
+
+end LeanPqc.Sphincs

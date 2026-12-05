@@ -20,7 +20,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 |---|---|---|---|---|---|---|
 | `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, SHAKE-256 hashToPoint, norm check. Reference test vector verified. |
 | `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Full verification pipeline: ExpandA, SampleInBall, UseHint, HighBits/LowBits decomposition, w1 encoding, c_tilde recomputation. |
-| `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Types, structural checks. Needs SHA-256 tweakable hash. |
+| `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Full verification pipeline: SHA-256 tweakable hash, ADRS, WOTS+ chains, FORS trees, Merkle auth paths, hypertree. |
 | `LeanPqc.Lamport` | Lamport | - | 8,192 B | 16,384 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | - | 2,144 B | 2,144 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 
@@ -29,6 +29,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | Module | What | Status |
 |---|---|---|
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | 11 NIST vectors verified |
+| `LeanPqc.Hash.Sha256` | Pure SHA-256 (FIPS 180-4) | Used by SPHINCS+ tweakable hash |
 | `LeanPqc.Hash.Shake128` | SHAKE-128 XOF (FIPS 202) | Used by ML-DSA ExpandA |
 | `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
@@ -178,7 +179,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] Falcon-512 test vector from reference implementation (norm check verified)
 - [ ] Falcon-512 full end-to-end verification (hashToPoint + poly mul in Lean #eval)
 - [x] ML-DSA-65 full verification pipeline (ExpandA, SampleInBall, UseHint, Decompose, w1 encoding, c_tilde recomputation)
-- [ ] SPHINCS+-SHA2-128f full verification (needs SHA-256 tweakable hash)
+- [x] SPHINCS+-SHA2-128f full verification (SHA-256 tweakable hash, ADRS, FORS, XMSS, hypertree)
 - [x] Multisig round-trip test (2-of-2 Lamport + WOTS+, threshold rejection, wrong message rejection)
 - [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
 - [ ] PqcVault sBPF deployment on devnet

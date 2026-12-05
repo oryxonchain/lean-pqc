@@ -1,4 +1,5 @@
 import LeanPqc.Hash.Keccak256
+import LeanPqc.Hash.Sha256
 import LeanPqc.Hash.Shake128
 import LeanPqc.Hash.Shake256
 import LeanPqc.Lamport.Types
@@ -18,6 +19,7 @@ import LeanPqc.MlDsa.Encoding
 import LeanPqc.MlDsa.Verify
 import LeanPqc.MlDsa.Proofs
 import LeanPqc.Sphincs.Types
+import LeanPqc.Sphincs.Hash
 import LeanPqc.Sphincs.Verify
 import LeanPqc.Sphincs.Proofs
 import LeanPqc.Keccak256

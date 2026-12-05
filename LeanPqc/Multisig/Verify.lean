@@ -68,7 +68,7 @@ def verifySigner (scheme : Scheme) (pkData sigData msg : Array UInt8) : Bool :=
   | .winternitz => verifyWinternitzRaw pkData sigData msg
   | .falcon     => false  -- Falcon verification not yet end-to-end testable
   | .mlDsa      => LeanPqc.MlDsa.verifyFromBytes pkData sigData msg
-  | .sphincs    => false  -- SPHINCS+ verification requires SHA-256 tweakable hash
+  | .sphincs    => false  -- SPHINCS+ verify exists but needs raw byte deserialization to wire in
 
 /-- Count approved signers. -/
 def countApproved (approvals : Array SignerApproval) : Nat :=
