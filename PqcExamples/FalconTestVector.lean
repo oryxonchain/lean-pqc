@@ -33,11 +33,11 @@ private def tv_s0 : Poly := { coeffs := #[12253, 12258, 12156, 15, 12183, 136, 1
 
 private def tv_norm_sq : Nat := 28746991
 
-/-- Verify norm bound using precomputed s0 and s1.
-    This checks the final step of Falcon-512 verification:
-    ||(s0, s1)||^2 <= beta^2
-    s0 and s1 were computed by the Python reference implementation
-    (tprest/falcon.py) using NTT multiplication. -/
+-- Verify norm bound using precomputed s0 and s1.
+-- This checks the final step of Falcon-512 verification:
+-- ||(s0, s1)||^2 <= beta^2
+-- s0 and s1 were computed by the Python reference implementation
+-- (tprest/falcon.py) using NTT multiplication.
 #eval do
   let normSq := Poly.sqNorm tv_s0 + Poly.sqNorm tv_s1
   if normSq <= betaSq then
