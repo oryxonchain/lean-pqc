@@ -18,7 +18,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 
 | Module | Scheme | Standard | Sig Size | PK Size | Security | Status |
 |---|---|---|---|---|---|---|
-| `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, hashToPoint. No e2e test vector yet. |
+| `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, SHAKE-256 hashToPoint, norm check. Reference test vector verified. |
 | `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Types, poly arithmetic, verification skeleton. Needs SHAKE-128. |
 | `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Types, structural checks. Needs SHA-256 tweakable hash. |
 | `LeanPqc.Lamport` | Lamport | - | 8,192 B | 16,384 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
@@ -52,7 +52,7 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests (17 total)
+## Build-time tests (19 total)
 
 ```
 PASS: Keccak-256('')
@@ -72,6 +72,8 @@ PASS: Lamport sign-then-verify succeeded
 PASS: Wrong message correctly rejected
 PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
+PASS: Falcon-512 norm check (reference test vector)
+PASS: Falcon-512 test vector dimensions correct (n=512)
 ```
 
 ## Theorems
@@ -169,7 +171,8 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] JavaScript signing library (Lamport + WOTS+)
 - [x] Cross-verification: JS outputs match Lean `#eval` outputs
 - [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
-- [ ] Falcon-512 end-to-end signature verification (test vector needed)
+- [x] Falcon-512 test vector from reference implementation (norm check verified)
+- [ ] Falcon-512 full end-to-end verification (hashToPoint + poly mul in Lean #eval)
 - [ ] ML-DSA-65 full verification (needs SHAKE-128 matrix expansion)
 - [ ] SPHINCS+-SHA2-128f full verification (needs SHA-256 tweakable hash)
 - [ ] Multisig round-trip test
