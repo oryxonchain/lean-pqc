@@ -66,7 +66,7 @@ def verifySigner (scheme : Scheme) (pkData sigData msg : Array UInt8) : Bool :=
   | .lamport    => verifyLamportRaw pkData sigData msg
   | .winternitz => verifyWinternitzRaw pkData sigData msg
   | .falcon     => false  -- Falcon verification not yet end-to-end testable
-  | .mlDsa      => false  -- ML-DSA verification requires SHAKE-128 matrix expansion
+  | .mlDsa      => false  -- ML-DSA verify exists but needs raw byte deserialization to wire in
   | .sphincs    => false  -- SPHINCS+ verification requires SHA-256 tweakable hash
 
 /-- Count approved signers. -/

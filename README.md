@@ -19,7 +19,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | Module | Scheme | Standard | Sig Size | PK Size | Security | Status |
 |---|---|---|---|---|---|---|
 | `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, SHAKE-256 hashToPoint, norm check. Reference test vector verified. |
-| `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Types, poly arithmetic, ExpandA (SHAKE-128), SampleInBall. Needs UseHint for full e2e. |
+| `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Full verification pipeline: ExpandA, SampleInBall, UseHint, HighBits/LowBits decomposition, w1 encoding, c_tilde recomputation. |
 | `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Types, structural checks. Needs SHA-256 tweakable hash. |
 | `LeanPqc.Lamport` | Lamport | - | 8,192 B | 16,384 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | - | 2,144 B | 2,144 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
@@ -177,8 +177,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
 - [x] Falcon-512 test vector from reference implementation (norm check verified)
 - [ ] Falcon-512 full end-to-end verification (hashToPoint + poly mul in Lean #eval)
-- [x] ML-DSA-65 ExpandA (SHAKE-128 matrix expansion) + SampleInBall
-- [ ] ML-DSA-65 full verification (needs UseHint / HighBits decomposition)
+- [x] ML-DSA-65 full verification pipeline (ExpandA, SampleInBall, UseHint, Decompose, w1 encoding, c_tilde recomputation)
 - [ ] SPHINCS+-SHA2-128f full verification (needs SHA-256 tweakable hash)
 - [x] Multisig round-trip test (2-of-2 Lamport + WOTS+, threshold rejection, wrong message rejection)
 - [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
