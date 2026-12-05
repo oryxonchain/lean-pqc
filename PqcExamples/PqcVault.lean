@@ -2,6 +2,13 @@
   PqcExamples.PqcVault
   Post-quantum secured vault for Solana, using the lean-svm API.
 
+  ⚠️  VERIFICATION MODEL — NOT DEPLOYABLE YET
+  This program builds against the lean-svm API and all proofs are
+  kernel-checked, but it cannot compile to sBPF until lean-svm adds
+  the sol_keccak256 syscall (see https://github.com/aeyakovenko/lean-svm/issues/17).
+  Uses our sysKeccak256 model (LeanPqc.Keccak256) which follows the same
+  interface as lean-svm's sysSha256 and will be a drop-in replacement.
+
   Accounts:
     0. `[signer]`   Authority
     1. `[writable]` Vault (owned by program)
@@ -13,16 +20,12 @@
   Instruction data layout for withdrawal:
     Bytes 0..8:    u64 transfer amount
     Bytes 8..40:   32-byte message hash (hash of nonce || amount || dest_key)
-    For each of 8 verified bits (reduced from 256 for CU budget):
+    For each of numElements verified elements:
       Bytes 40+i*64 .. 40+i*64+32:  sig element (preimage)
       Bytes 40+i*64+32 .. 40+i*64+64: pk element (expected hash)
 
   Security: requires BOTH Ed25519 signer AND valid Keccak-256 hash-chain
   signature verification. Even if Ed25519 falls, funds are safe.
-
-  Uses our sysKeccak256 model (LeanPqc.Keccak256) which follows the same
-  interface as lean-svm's sysSha256. When lean-svm issue #17 lands,
-  this will use the native sol_keccak256 syscall.
 -/
 import LeanSVM
 import LeanPqc.Keccak256
@@ -31,6 +34,25 @@ open LeanSVM
 open LeanPqc (keccak)
 
 namespace PqcExamples.PqcVault
+
+/-! ### Configuration -/
+
+/-- Number of Lamport signature elements to verify.
+    **Production MUST use 256** (full 256-bit security) or at minimum 128
+    (128-bit quantum security via Grover's bound).
+
+    This example uses 8 for fast Lean #eval testing. 8 elements = 8 bits
+    of security, which is trivially brute-forceable (256 attempts).
+    DO NOT deploy with numElements < 128. -/
+def numElements : Nat := 8
+
+/-- Production element count. Use this for real deployments. -/
+def numElementsProduction : Nat := 256
+
+/-- Instruction data size: 8 (amount) + 32 (msgHash) + numElements * 64. -/
+def ixDataSize : Nat := 40 + numElements * 64
+
+/-! ### Verification -/
 
 /-- Verify one Lamport signature element on-chain:
     hash the 32-byte sig element with Keccak-256, compare against 32-byte pk element.
@@ -63,6 +85,8 @@ def verifyPqSig (ixPtr : Ptr) (baseOffset : UInt64) : Nat → SolanaM Bool
     else
       verifyPqSig ixPtr baseOffset n
 
+/-! ### Transfer -/
+
 /-- Transfer lamports with overflow/underflow checks. -/
 @[inline] def transferLamports (fromAcc toAcc : AccountView) (amount : UInt64) : SolanaM Unit := do
   let fromBal ← AccountView.lamports fromAcc
@@ -72,7 +96,11 @@ def verifyPqSig (ixPtr : Ptr) (baseOffset : UInt64) : Nat → SolanaM Bool
   AccountView.setLamports fromAcc newFrom
   AccountView.setLamports toAcc newTo
 
-/-- PqcVault entrypoint. -/
+/-! ### Entrypoint -/
+
+/-- PqcVault entrypoint.
+    Verifies `numElements` Lamport signature elements via Keccak-256 hash chains
+    before allowing a lamport transfer. See module doc for ix data layout. -/
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (authority, vault, dest, ix, progId) ← Input.parse3 input
   -- 1. Authority must sign
@@ -93,11 +121,11 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   SolanaM.require (vLen == 72) Err.invalidAccountData
   let authOk ← pubkeyEq (AccountView.dataPtr vault) (AccountView.keyPtr authority)
   SolanaM.require authOk Err.illegalOwner
-  -- 5. Instruction data: amount (8) + msgHash (32) + 8 elements * 64 bytes = 552
-  SolanaM.require (ix.len >= 552) Err.invalidInstructionData
+  -- 5. Instruction data: amount (8) + msgHash (32) + numElements * 64 bytes
+  SolanaM.require (ix.len >= ixDataSize.toUInt64) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 0
   -- 6. PQ SIGNATURE VERIFICATION via Keccak-256
-  let pqValid ← verifyPqSig ix.ptr 40 8
+  let pqValid ← verifyPqSig ix.ptr 40 numElements
   SolanaM.require pqValid Err.invalidArgument
   -- 7. Execute transfer
   transferLamports vault dest amount
