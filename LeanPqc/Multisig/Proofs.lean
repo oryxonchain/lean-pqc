@@ -5,6 +5,7 @@
 
 import LeanPqc.Multisig.Types
 import LeanPqc.Multisig.Verify
+import LeanPqc.MlDsa.Encoding
 
 namespace LeanPqc.Multisig
 
@@ -32,9 +33,10 @@ theorem falcon_signer_always_fails (pkData sigData msg : Array UInt8) :
     verifySigner Scheme.falcon pkData sigData msg = false := by
   simp [verifySigner]
 
-/-- ML-DSA signer always fails (explicitly unimplemented). -/
-theorem mlDsa_signer_always_fails (pkData sigData msg : Array UInt8) :
-    verifySigner Scheme.mlDsa pkData sigData msg = false := by
+/-- ML-DSA signer dispatches to full verification pipeline. -/
+theorem mlDsa_signer_dispatches (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.mlDsa pkData sigData msg =
+    LeanPqc.MlDsa.verifyFromBytes pkData sigData msg := by
   simp [verifySigner]
 
 /-- SPHINCS+ signer always fails (explicitly unimplemented). -/
