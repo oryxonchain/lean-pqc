@@ -52,7 +52,7 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests (19 total)
+## Build-time tests (22 total)
 
 ```
 PASS: Keccak-256('')
@@ -74,6 +74,9 @@ PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
 PASS: Falcon-512 norm check (reference test vector)
 PASS: Falcon-512 test vector dimensions correct (n=512)
+PASS: 2-of-2 multisig (Lamport + WOTS+) verified
+PASS: 1-of-2 correctly rejected (threshold=2, approved=1)
+PASS: wrong message rejected by both signers
 ```
 
 ## Theorems
@@ -175,7 +178,7 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [ ] Falcon-512 full end-to-end verification (hashToPoint + poly mul in Lean #eval)
 - [ ] ML-DSA-65 full verification (needs SHAKE-128 matrix expansion)
 - [ ] SPHINCS+-SHA2-128f full verification (needs SHA-256 tweakable hash)
-- [ ] Multisig round-trip test
+- [x] Multisig round-trip test (2-of-2 Lamport + WOTS+, threshold rejection, wrong message rejection)
 - [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
 - [ ] PqcVault sBPF deployment on devnet
 - [ ] Publish JS library to npm

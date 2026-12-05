@@ -6,3 +6,4 @@ import PqcExamples.LamportRoundTrip
 import PqcExamples.WinternitzRoundTrip
 import PqcExamples.PqcVault
 import PqcExamples.FalconTestVector
+import PqcExamples.MultisigRoundTrip
