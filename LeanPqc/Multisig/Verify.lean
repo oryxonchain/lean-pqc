@@ -4,6 +4,9 @@
 
   Each signer provides their full signature + public key data.
   Verification dispatches to the actual scheme-specific verify function.
+
+  Designed for Toly's cold storage model: "rely on a multisig with 3
+  different pqc schemes for cold storage. Rotate each one as they harden."
 -/
 
 import LeanPqc.Multisig.Types
@@ -60,9 +63,11 @@ def verifyWinternitzRaw (pk sig msg : Array UInt8) : Bool :=
     msg: the message that was signed -/
 def verifySigner (scheme : Scheme) (pkData sigData msg : Array UInt8) : Bool :=
   match scheme with
-  | .lamport => verifyLamportRaw pkData sigData msg
+  | .lamport    => verifyLamportRaw pkData sigData msg
   | .winternitz => verifyWinternitzRaw pkData sigData msg
-  | .falcon => false  -- Falcon verification not yet testable, explicitly returns false
+  | .falcon     => false  -- Falcon verification not yet end-to-end testable
+  | .mlDsa      => false  -- ML-DSA verification requires SHAKE-128 matrix expansion
+  | .sphincs    => false  -- SPHINCS+ verification requires SHA-256 tweakable hash
 
 /-- Count approved signers. -/
 def countApproved (approvals : Array SignerApproval) : Nat :=

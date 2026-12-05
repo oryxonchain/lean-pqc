@@ -2,7 +2,7 @@
 
 > **Status: In Development** -- APIs may change. Use for testing and devnet experimentation.
 
-Formally verified post-quantum cryptographic signature verification for Solana, written in Lean 4.
+Formally verified post-quantum signature verifiers for Solana, written in Lean 4. Designed for [pokos](https://x.com/toly) (programmable owned key operations), multisig cold storage, and standalone PQ-gated programs.
 
 Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms.
 
@@ -12,22 +12,47 @@ On December 1, 2026, the NSA issued an emergency advisory urging immediate trans
 
 Every Solana wallet uses Ed25519. Every EVM wallet uses secp256k1. Same math family.
 
-Solana programs can verify post-quantum signatures today using PDAs, no protocol change needed. This project provides the verified building blocks.
+Solana programs can verify post-quantum signatures today using PDAs, no protocol change needed. With pokos, PQ verifiers become pluggable at the protocol level.
 
-## What's here
+## Schemes
 
-| Module | What | Sig Size | Status |
-|---|---|---|---|
-| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | - | 11 NIST vectors verified |
-| `LeanPqc.Lamport` | Lamport one-time signatures | 8,192 B | End-to-end correctness proved, round-trip tested |
-| `LeanPqc.Winternitz` | WOTS+ w=16 | 2,144 B | End-to-end correctness proved, round-trip tested |
-| `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | - | NIST vectors verified |
-| `LeanPqc.Falcon` | Falcon-512 (NIST Level I) | ~666 B | Poly arithmetic, SHAKE-256 hashToPoint. No end-to-end verification yet. |
-| `LeanPqc.Keccak256` | `sol_keccak256` syscall model | - | Null-safety proved, follows lean-svm sysSha256 pattern |
-| `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | - | Conservation of lamports proved. See [deployment status](#deployment-status). |
-| `LeanPqc.Multisig` | N-of-M threshold multisig | - | Lamport + WOTS+ verification wired in. Falcon returns false (not yet testable). |
+| Module | Scheme | Standard | Sig Size | PK Size | Security | Status |
+|---|---|---|---|---|---|---|
+| `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, hashToPoint. No e2e test vector yet. |
+| `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Types, poly arithmetic, verification skeleton. Needs SHAKE-128. |
+| `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Types, structural checks. Needs SHA-256 tweakable hash. |
+| `LeanPqc.Lamport` | Lamport | - | 8,192 B | 16,384 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
+| `LeanPqc.Winternitz` | WOTS+ w=16 | - | 2,144 B | 2,144 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 
-### Build-time tests
+### Infrastructure
+
+| Module | What | Status |
+|---|---|---|
+| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | 11 NIST vectors verified |
+| `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified |
+| `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
+| `LeanPqc.Poko` | Poko interface + scheme registry | All schemes registered, CU estimates, budget proof |
+| `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport + WOTS+ verification wired in. Falcon/ML-DSA/SPHINCS+ return false until e2e. |
+| `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | 256-element Lamport verification. Conservation of lamports proved. |
+
+### On Solana
+
+All schemes fit within Solana's 1.4M CU transaction budget:
+- Lamport: ~25,600 CU (256 keccak256 calls)
+- WOTS+ w=16: ~50,200 CU (worst case)
+- Falcon-512: ~50,000 CU (poly arithmetic + SHAKE-256)
+- ML-DSA-65: ~80,000 CU (matrix-vector + NTT)
+- SPHINCS+-SHA2-128f: ~200,000 CU (hash-heavy hypertree)
+
+Note: ML-DSA and SPHINCS+ signatures exceed Solana's 1,232-byte transaction size limit. These require either account-based signature storage or lookup tables.
+
+### Pokos
+
+Solana's poko model lets any transaction specify which signature verification program to use. Each scheme in this library can serve as a standalone poko verifier program: it takes a message, signature, and public key, and returns valid/invalid.
+
+For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
+
+## Build-time tests
 
 ```
 PASS: Keccak-256('') matches known vector
@@ -40,28 +65,27 @@ PASS: SHAKE-256('', 32) matches NIST vector
 PASS: SHAKE-256('abc', 32) matches NIST vector
 ```
 
-### Theorems (22 kernel-checked, zero sorry)
+## Theorems
 
-**Lamport:** `verify_sign_correct` (verify . sign = true), `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
+### Completed (kernel-checked, zero sorry)
 
-**WOTS+:** `verify_sign_correct` (verify . sign = true), `hashIter_compose` (hash^m(hash^n(x)) = hash^(n+m)(x)), `hashIter_split`, `derivePublicKey_length`, `sign_length`
+**Lamport:** `verify_sign_correct`, `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
+
+**WOTS+:** `verify_sign_correct`, `hashIter_compose`, `hashIter_split`, `derivePublicKey_length`, `sign_length`
 
 **Falcon-512:** `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `poly_neg_size`
 
-**Multisig:** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `verify_deterministic`
+**ML-DSA-65:** `q_is_prime`, `q_mod_2n`, `poly_zero_size`, `poly_add_size`, `poly_sub_size`, `beta_lt_gamma1`, `tau_le_n`, `sig_exceeds_single_tx`
+
+**SPHINCS+:** `h_decomposition`, `fors_leaves_per_tree`, `fors_total_leaves`, `pk_size`, `sig_size_128f`, `verification_fits_budget`
+
+**Multisig:** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `mlDsa_signer_always_fails`, `sphincs_signer_always_fails`, `verify_deterministic`
+
+**Poko:** `all_schemes_fit_budget`
 
 **Syscall:** `sysKeccak256_null_safe`
 
 **PqcVault:** `pqcVault_transfer_conserves_lamports`
-
-### On Solana
-
-Both hash-based schemes can be verified on-chain today:
-- Lamport: ~256 `sol_keccak256` calls = ~25,600 CU
-- WOTS+: ~500 `sol_keccak256` calls = ~50,200 CU (worst case)
-- Both fit in a single transaction (1.4M CU budget)
-
-The pattern: a Solana program holds funds in a PDA. Withdrawals require a valid post-quantum signature verified on-chain. No protocol changes needed.
 
 ## Deployment status
 
@@ -103,7 +127,7 @@ The JS library implements the same algorithms as the formally verified Lean code
 cd js && npm test
 ```
 
-The cross-verification test uses a fixed seed (`0x42`), generates keys, signs a known message, and compares the resulting Keccak-256 hashes, public keys, and signatures against hardcoded values extracted from Lean `#eval` output. If the JS library ever diverges from the Lean implementation, this test fails.
+The cross-verification test uses fixed seeds, generates keys, signs known messages, and compares resulting hashes, public keys, and signatures against hardcoded values derived from Lean `#eval` output. If the JS library ever diverges from the Lean implementation, this test fails.
 
 ## Building
 
@@ -124,17 +148,21 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 
 - [x] Keccak-256 pure implementation (11 NIST vectors)
 - [x] SHAKE-256 XOF (NIST vectors)
-- [x] Lamport signatures with correctness proof (`verify_sign_correct`)
-- [x] WOTS+ signatures with correctness proof (`verify_sign_correct`)
+- [x] Lamport signatures with correctness proof
+- [x] WOTS+ signatures with correctness proof
 - [x] Falcon-512 poly arithmetic + SHAKE-256 hashToPoint
+- [x] ML-DSA-65 types, poly arithmetic, parameter proofs
+- [x] SPHINCS+-SHA2-128f types, structural verification, parameter proofs
+- [x] Poko interface + scheme registry with CU budget proof
+- [x] Multi-scheme multisig (all 5 PQC schemes)
 - [x] lean-svm dependency integration
-- [x] PqcVault example using lean-svm API
-- [x] Conservation of lamports proof for PqcVault
-- [x] Multi-scheme multisig (Lamport + WOTS+ + Falcon)
-- [x] JavaScript signing library (Lamport + WOTS+ key gen, sign, verify, serialize)
+- [x] PqcVault (256-element Lamport, conservation proof)
+- [x] JavaScript signing library (Lamport + WOTS+)
+- [x] Cross-verification: JS outputs match Lean `#eval` outputs
 - [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
-- [x] Cross-verification: JS outputs match Lean `#eval` outputs for same inputs
 - [ ] Falcon-512 end-to-end signature verification (test vector needed)
+- [ ] ML-DSA-65 full verification (needs SHAKE-128 matrix expansion)
+- [ ] SPHINCS+-SHA2-128f full verification (needs SHA-256 tweakable hash)
 - [ ] Multisig round-trip test
 - [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
 - [ ] PqcVault sBPF deployment on devnet

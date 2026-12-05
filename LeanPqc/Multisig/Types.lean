@@ -8,20 +8,24 @@
   This implements N-of-M threshold verification where each signer can use
   a DIFFERENT PQC scheme. If one scheme breaks, the others still protect.
 
-  Supported schemes:
-    - Lamport (hash-based, simplest, largest sigs)
-    - WOTS+ (hash-based, 3.8x smaller)
-    - Falcon-512 (lattice-based, smallest sigs)
+  Supported schemes (matching Solana's poko target set):
+    - Falcon-512 (FIPS 206, lattice-based, smallest sigs)
+    - ML-DSA-65 (FIPS 204, lattice-based, highest classical security)
+    - SPHINCS+-SHA2-128f (FIPS 205, hash-based, stateless, conservative)
+    - Lamport (hash-based, simplest, largest sigs, one-time)
+    - WOTS+ w=16 (hash-based, 3.8x smaller than Lamport, one-time)
 -/
 
 namespace LeanPqc.Multisig
 
 /-- Which PQC scheme a signer uses. -/
 inductive Scheme where
-  | lamport
-  | winternitz
-  | falcon
-  deriving Repr, BEq
+  | falcon      -- FIPS 206
+  | mlDsa       -- FIPS 204
+  | sphincs     -- FIPS 205
+  | lamport     -- hash-based, one-time
+  | winternitz  -- hash-based, one-time
+  deriving Repr, BEq, DecidableEq
 
 /-- A signer's public key material, tagged by scheme. -/
 structure SignerKey where

@@ -32,4 +32,14 @@ theorem falcon_signer_always_fails (pkData sigData msg : Array UInt8) :
     verifySigner Scheme.falcon pkData sigData msg = false := by
   simp [verifySigner]
 
+/-- ML-DSA signer always fails (explicitly unimplemented). -/
+theorem mlDsa_signer_always_fails (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.mlDsa pkData sigData msg = false := by
+  simp [verifySigner]
+
+/-- SPHINCS+ signer always fails (explicitly unimplemented). -/
+theorem sphincs_signer_always_fails (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.sphincs pkData sigData msg = false := by
+  simp [verifySigner]
+
 end LeanPqc.Multisig
