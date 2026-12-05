@@ -45,10 +45,12 @@ structure PublicKey where
   h : Poly
   deriving Repr
 
-/-- A Falcon-512 signature: nonce (40 bytes) + compressed polynomial s2. -/
+/-- A Falcon-512 signature: salt (40 bytes) + short polynomial s1.
+    The reference implementation calls this s1; s0 is recomputed during
+    verification as s0 = HashToPoint(salt||msg) - s1*h. -/
 structure Signature where
-  nonce : Array UInt8      -- 40 bytes
-  s2    : Poly             -- decoded from compressed format
+  salt : Array UInt8       -- 40 bytes
+  s1   : Poly              -- decoded from compressed format
   deriving Repr
 
 /-- Reduce a signed integer modulo q to [0, q-1]. -/

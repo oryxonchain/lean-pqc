@@ -5,3 +5,4 @@ import PqcExamples.WinternitzDemo
 import PqcExamples.LamportRoundTrip
 import PqcExamples.WinternitzRoundTrip
 import PqcExamples.PqcVault
+import PqcExamples.FalconTestVector
