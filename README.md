@@ -29,7 +29,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | Module | What | Status |
 |---|---|---|
 | `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | 11 NIST vectors verified |
-| `LeanPqc.Hash.Sha256` | Pure SHA-256 (FIPS 180-4) | Used by SPHINCS+ tweakable hash |
+| `LeanPqc.Hash.Sha256` | Pure SHA-256 (FIPS 180-4) | 9 NIST vectors verified. Used by SPHINCS+ tweakable hash |
 | `LeanPqc.Hash.Shake128` | SHAKE-128 XOF (FIPS 202) | Used by ML-DSA ExpandA |
 | `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
@@ -54,7 +54,7 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests (22 total)
+## Build-time tests (31 total)
 
 ```
 PASS: Keccak-256('')
@@ -79,6 +79,15 @@ PASS: Falcon-512 test vector dimensions correct (n=512)
 PASS: 2-of-2 multisig (Lamport + WOTS+) verified
 PASS: 1-of-2 correctly rejected (threshold=2, approved=1)
 PASS: wrong message rejected by both signers
+PASS: SHA-256('')
+PASS: SHA-256('abc')
+PASS: SHA-256(448-bit NIST)
+PASS: SHA-256(0x00)
+PASS: SHA-256(pangram)
+PASS: SHA-256(pangram with dot)
+PASS: SHA-256(55 zero bytes)
+PASS: SHA-256(56 zero bytes)
+PASS: SHA-256(64 zero bytes)
 ```
 
 ## Theorems

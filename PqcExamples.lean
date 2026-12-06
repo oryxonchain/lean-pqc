@@ -7,3 +7,4 @@ import PqcExamples.WinternitzRoundTrip
 import PqcExamples.PqcVault
 import PqcExamples.FalconTestVector
 import PqcExamples.MultisigRoundTrip
+import PqcExamples.Sha256Vectors
