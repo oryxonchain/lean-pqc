@@ -10,3 +10,4 @@ import PqcExamples.Sha256Vectors
 import PqcExamples.MlDsaTestVector
 import PqcExamples.SphincsTestVector
 import PqcExamples.FalconRegistry
+import PqcExamples.KeccakSvmTest
