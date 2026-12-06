@@ -48,34 +48,31 @@ def ixDataSize : Nat := 40 + numElements * 64
 
 /-- Verify one Lamport signature element on-chain:
     hash the 32-byte sig element with SHA-256, compare against 32-byte pk element.
-    Uses stackAlloc for zero-heap operation. -/
-def verifyOneElement (ixPtr : Ptr) (sigOffset pkOffset : UInt64) : SolanaM Bool := do
-  -- Build slice descriptor for the 32-byte sig element
-  let sliceDesc ← stackAlloc 16
+    sliceDesc and hashBuf are pre-allocated buffers passed in from the caller
+    to avoid stackAlloc inside a recursive loop. -/
+@[inline] def verifyOneElement (sliceDesc hashBuf : Ptr) (ixPtr : Ptr)
+    (sigOffset pkOffset : UInt64) : SolanaM Bool := do
   storeU64 sliceDesc 0 (ixPtr + sigOffset)
   storeU64 sliceDesc 8 32
-  -- Allocate 32 bytes for hash result
-  let hashBuf ← stackAlloc 32
-  -- Hash sig element with SHA-256 (lean-svm native syscall)
   let rc ← sha256 sliceDesc 1 hashBuf
   SolanaM.require (rc == 0) Err.invalidArgument
-  -- Compare hash against pk element
   pubkeyEq hashBuf (ixPtr + pkOffset)
 
 /-- Verify N Lamport signature elements. Each element is 64 bytes in ix data:
     32 bytes sig preimage + 32 bytes expected pk hash.
-    Returns true only if ALL elements verify. -/
-def verifyPqSig (ixPtr : Ptr) (baseOffset : UInt64) : Nat → SolanaM Bool
+    Returns true only if ALL elements verify.
+    sliceDesc (16 bytes) and hashBuf (32 bytes) are pre-allocated. -/
+def verifyPqSig (sliceDesc hashBuf : Ptr) (ixPtr : Ptr) (baseOffset : UInt64) : Nat → SolanaM Bool
   | 0 => SolanaM.pure true
   | n + 1 => do
     let i := n
     let sigOff := baseOffset + (i * 64).toUInt64
     let pkOff := sigOff + 32
-    let ok ← verifyOneElement ixPtr sigOff pkOff
+    let ok ← verifyOneElement sliceDesc hashBuf ixPtr sigOff pkOff
     if !ok then
       SolanaM.pure false
     else
-      verifyPqSig ixPtr baseOffset n
+      verifyPqSig sliceDesc hashBuf ixPtr baseOffset n
 
 /-! ### Transfer -/
 
@@ -117,7 +114,10 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   SolanaM.require (ix.len >= ixDataSize.toUInt64) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 0
   -- 6. PQ SIGNATURE VERIFICATION via SHA-256
-  let pqValid ← verifyPqSig ix.ptr 40 numElements
+  -- Allocate reusable buffers outside the loop (lean-svm requires this)
+  let sliceDesc ← stackAlloc 16
+  let hashBuf ← stackAlloc 32
+  let pqValid ← verifyPqSig sliceDesc hashBuf ix.ptr 40 numElements
   SolanaM.require pqValid Err.invalidArgument
   -- 7. Execute transfer
   transferLamports vault dest amount
