@@ -1,5 +1,6 @@
 export * as lamport from "./lamport";
 export * as winternitz from "./winternitz";
+export * as falcon from "./falcon";
 export { keccak256 } from "./keccak";
 export {
   generateOnChainKey,
