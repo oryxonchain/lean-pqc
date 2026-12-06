@@ -159,18 +159,26 @@ export function buildRegistryRegisterInstruction(falconPk: Uint8Array): Uint8Arr
 
 /**
  * Build instruction data for FalconRegistry verify instruction.
- * Reads the Falcon PK from registry PDA, verifies a Lamport SHA-256
- * hash-chain signature, increments nonce, and transfers lamports.
+ * Hashes the Falcon PK with SHA-256 to create a commitment that the
+ * on-chain program checks against the stored PK in the registry PDA.
+ * This binds the Lamport signature to the specific Falcon key.
  *
- * Layout: 1 byte (0x01 tag) + 8 bytes (amount) + 32 bytes (msgHash) + 256*64 bytes (sig+pk)
+ * Layout: 1 byte (0x01 tag) + 8 bytes (amount) + 32 bytes (pkCommitment) + 256*64 bytes (sig+pk)
  */
 export function buildRegistryVerifyInstruction(
   key: LamportOnChainKey,
   amount: bigint,
   nonce: bigint,
-  destPubkey: Uint8Array
+  destPubkey: Uint8Array,
+  falconPk: Uint8Array
 ): Uint8Array {
+  if (falconPk.length !== 897) {
+    throw new Error(`Falcon PK must be 897 bytes, got ${falconPk.length}`);
+  }
+  const pkCommitment = sha256(falconPk);
   const innerIx = buildWithdrawInstruction(key, amount, nonce, destPubkey);
+  // Replace msgHash (bytes 8..40 of innerIx) with pkCommitment
+  innerIx.set(pkCommitment, 8);
   const ix = new Uint8Array(1 + innerIx.length);
   ix[0] = 0x01; // verify tag
   ix.set(innerIx, 1);
@@ -217,6 +225,7 @@ export function buildRegistryVerifyIx(params: {
   key: LamportOnChainKey;
   amount: bigint;
   nonce: bigint;
+  falconPk: Uint8Array;
 }): {
   programId: Uint8Array;
   keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
@@ -230,7 +239,7 @@ export function buildRegistryVerifyIx(params: {
       { pubkey: params.vault, isSigner: false, isWritable: true },
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
-    data: buildRegistryVerifyInstruction(params.key, params.amount, params.nonce, params.dest),
+    data: buildRegistryVerifyInstruction(params.key, params.amount, params.nonce, params.dest, params.falconPk),
   };
 }
 

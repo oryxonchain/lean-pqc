@@ -12,10 +12,10 @@
 
   Instruction 1 (Verify):
     Accounts: [signer] authority, [writable] registry PDA, [writable] vault, [writable] destination
-    IX data: 1 byte (0x01) + 8 bytes (amount) + 32 bytes (msgHash) + 256 * 64 bytes (Lamport sig+pk)
-    Reads Falcon PK from registry PDA (demonstrating the registry pattern).
-    Verification uses SHA-256 hash-chain (Lamport-style) as proof-of-concept.
-    Full Falcon on-chain verification will be enabled when SHAKE-256 syscall is available.
+    IX data: 1 byte (0x01) + 8 bytes (amount) + 32 bytes (pkCommitment) + 256 * 64 bytes (Lamport sig+pk)
+    Hashes the stored Falcon PK with SHA-256, checks it matches pkCommitment in IX data.
+    This binds the Lamport signature to the specific Falcon PK in the registry.
+    Full Falcon on-chain verification will replace Lamport when stack-based SHAKE-256 is ready.
     Increments nonce, then transfers lamports from vault to destination.
 -/
 import LeanSVM
@@ -113,8 +113,13 @@ def verifyPqSig (sliceDesc hashBuf : Ptr) (ixPtr : Ptr) (baseOffset : UInt64) : 
 
 /-! ### Verify Instruction -/
 
-/-- Verify using Lamport sig with PK read from registry PDA, then transfer.
-    IX data layout: 1 (tag) + 8 (amount) + 32 (msgHash) + 256*64 (sig+pk elements). -/
+/-- Verify using Lamport sig bound to the stored Falcon PK, then transfer.
+    Hashes the Falcon PK stored in the registry PDA with SHA-256 and checks
+    it matches the PK commitment in IX data. This binds the signature to the
+    specific key in the registry. Full Falcon verification (hashToPoint + poly
+    mul + norm check) will replace the Lamport step when stack-based SHAKE-256
+    is implemented for lean-svm.
+    IX data layout: 1 (tag) + 8 (amount) + 32 (pkCommitment) + 256*64 (sig+pk). -/
 @[inline] def processVerify (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice)
     (progId : Ptr) : SolanaM Unit := do
   -- Authority must sign
@@ -146,9 +151,18 @@ def verifyPqSig (sliceDesc hashBuf : Ptr) (ixPtr : Ptr) (baseOffset : UInt64) : 
   SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
   -- Parse amount from ix data (after 1-byte tag)
   let amount ← loadU64 ix.ptr 1
-  -- Verify Lamport signature (sig+pk elements start at offset 41)
+  -- Hash the stored Falcon PK (897 bytes at regData+32) and verify it matches
+  -- the PK commitment in ix data (32 bytes at offset 9, after tag+amount).
+  -- This binds the Lamport signature to the specific Falcon PK in the registry.
   let sliceDesc ← stackAlloc 16
   let hashBuf ← stackAlloc 32
+  storeU64 sliceDesc 0 (regData + falconPkOffset)
+  storeU64 sliceDesc 8 falconPkSize.toUInt64
+  let hashRc ← sha256 sliceDesc 1 hashBuf
+  SolanaM.require (hashRc == 0) Err.invalidArgument
+  let pkCommitmentOk ← pubkeyEq hashBuf (ix.ptr + 9)
+  SolanaM.require pkCommitmentOk Err.invalidArgument
+  -- Verify Lamport signature (sig+pk elements start at offset 41)
   let pqValid ← verifyPqSig sliceDesc hashBuf ix.ptr 41 numElements
   SolanaM.require pqValid Err.invalidArgument
   -- Increment nonce

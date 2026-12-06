@@ -113,15 +113,19 @@ def VerifyResult.isValid : VerifyResult → Bool
   | .valid => true
   | _ => false
 
-/-- Estimated compute units for on-chain verification. -/
+/-- Estimated compute units for on-chain verification.
+    These are rough estimates, not benchmarked. Blueshift's solana-falcon512
+    measures ~175k CU for Falcon with SHAKE-256 in Rust. Lamport and WOTS+
+    estimates are based on per-hash CU costs. ML-DSA and SPHINCS+ are guesses
+    pending implementation. Do not use these for precise CU budgeting. -/
 def Scheme.estimatedCU : Scheme → Nat
-  | .falcon     => 50000    -- poly arithmetic + SHAKE-256 hashToPoint
-  | .mlDsa      => 80000    -- matrix-vector operations + NTT
-  | .sphincs    => 200000   -- many hash evaluations (SPHINCS+ is slow to verify)
-  | .lamport    => 25600    -- 256 keccak256 calls at ~100 CU each
-  | .winternitz => 50200    -- ~500 keccak256 calls worst case
+  | .falcon     => 175000   -- blueshift benchmark: ~175k with SHAKE-256 in Rust
+  | .mlDsa      => 300000   -- estimate, not benchmarked (NTT + matrix ops)
+  | .sphincs    => 500000   -- estimate, not benchmarked (hash-heavy hypertree)
+  | .lamport    => 25600    -- 256 hash calls at ~100 CU each
+  | .winternitz => 50200    -- ~500 hash calls worst case
 
-/-- All schemes fit within Solana's 1.4M CU transaction budget. -/
+/-- All schemes fit within Solana's 1.4M CU transaction budget (estimated). -/
 theorem all_schemes_fit_budget : ∀ s : Scheme, s.estimatedCU ≤ 1400000 := by
   intro s; cases s <;> simp [Scheme.estimatedCU]
 

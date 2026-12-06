@@ -29,9 +29,11 @@ theorem threshold_zero_always_met (config : MultisigConfig)
     (verify config sigs msg).thresholdMet = true := by
   simp [verify, h, countApproved]
 
-/-- Falcon signer always fails (explicitly unimplemented). -/
-theorem falcon_signer_always_fails (pkData sigData msg : Array UInt8) :
-    verifySigner Scheme.falcon pkData sigData msg = false := by
+/-- Falcon signer dispatches to full Falcon verification pipeline
+    (PK decode + sig decompress + hashToPoint + poly mul + norm check). -/
+theorem falcon_signer_dispatches (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.falcon pkData sigData msg =
+    LeanPqc.Falcon.verifyFromBytes pkData sigData msg := by
   simp [verifySigner]
 
 /-- ML-DSA signer dispatches to full verification pipeline. -/

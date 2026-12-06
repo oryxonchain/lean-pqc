@@ -5,7 +5,7 @@
  * what the on-chain FalconRegistry program expects:
  *
  * Register: 0x00 + 897 bytes (Falcon PK)
- * Verify:   0x01 + 8 bytes (amount) + 32 bytes (msgHash) + 256*64 bytes (sig+pk)
+ * Verify:   0x01 + 8 bytes (amount) + 32 bytes (pkCommitment) + 256*64 bytes (sig+pk)
  *
  * Also verifies the Lamport signature elements are locally valid
  * (SHA-256 of each sig element matches the corresponding pk element).
@@ -70,13 +70,16 @@ describe("FalconRegistry: register instruction", () => {
 });
 
 describe("FalconRegistry: verify instruction", () => {
-  it("produces correct layout: 0x01 tag + amount + msgHash + sig/pk", () => {
+  const fakeFalconPk = new Uint8Array(897);
+  crypto.getRandomValues(fakeFalconPk);
+
+  it("produces correct layout: 0x01 tag + amount + pkCommitment + sig/pk", () => {
     const key = generateOnChainKey("sha256");
     const dest = new Uint8Array(32);
     crypto.getRandomValues(dest);
 
-    const ix = buildRegistryVerifyInstruction(key, 1000000n, 0n, dest);
-    // 1 (tag) + 8 (amount) + 32 (msgHash) + 256*64 (sig+pk)
+    const ix = buildRegistryVerifyInstruction(key, 1000000n, 0n, dest, fakeFalconPk);
+    // 1 (tag) + 8 (amount) + 32 (pkCommitment) + 256*64 (sig+pk)
     assert.strictEqual(ix.length, 1 + 8 + 32 + 256 * 64);
     assert.strictEqual(ix[0], 0x01);
   });
@@ -84,10 +87,20 @@ describe("FalconRegistry: verify instruction", () => {
   it("amount is encoded at correct offset (LE u64 at byte 1)", () => {
     const key = generateOnChainKey("sha256");
     const dest = new Uint8Array(32);
-    const ix = buildRegistryVerifyInstruction(key, 1000000n, 0n, dest);
+    const ix = buildRegistryVerifyInstruction(key, 1000000n, 0n, dest, fakeFalconPk);
     const view = new DataView(ix.buffer, ix.byteOffset);
     // amount at offset 1 (after tag byte)
     assert.strictEqual(view.getBigUint64(1, true), 1000000n);
+  });
+
+  it("pkCommitment is SHA-256 of falcon PK at offset 9", () => {
+    const key = generateOnChainKey("sha256");
+    const dest = new Uint8Array(32);
+    const ix = buildRegistryVerifyInstruction(key, 1000n, 0n, dest, fakeFalconPk);
+    const expectedCommitment = sha256(fakeFalconPk);
+    const actualCommitment = ix.slice(9, 41);
+    assert.deepStrictEqual(actualCommitment, expectedCommitment,
+      "pkCommitment must be SHA-256 of the Falcon PK");
   });
 
   it("every sig element SHA-256 hashes to its pk element", () => {
@@ -95,9 +108,9 @@ describe("FalconRegistry: verify instruction", () => {
     const dest = new Uint8Array(32);
     crypto.getRandomValues(dest);
 
-    const ix = buildRegistryVerifyInstruction(key, 500000n, 42n, dest);
+    const ix = buildRegistryVerifyInstruction(key, 500000n, 42n, dest, fakeFalconPk);
 
-    // Sig/pk elements start at offset 41 (1 tag + 8 amount + 32 msgHash)
+    // Sig/pk elements start at offset 41 (1 tag + 8 amount + 32 pkCommitment)
     for (let i = 0; i < 256; i++) {
       const offset = 41 + i * 64;
       const sigElem = ix.slice(offset, offset + 32);
@@ -125,7 +138,7 @@ describe("FalconRegistry: verify instruction", () => {
 
     const ix = buildRegistryVerifyIx({
       programId, authority, registryPda, vault, dest,
-      key, amount: 1000n, nonce: 0n,
+      key, amount: 1000n, nonce: 0n, falconPk: fakeFalconPk,
     });
 
     assert.strictEqual(ix.keys.length, 4);
@@ -145,31 +158,39 @@ describe("FalconRegistry: verify instruction", () => {
     assert.strictEqual(ix.data[0], 0x01);
   });
 
-  it("different nonces produce different message hashes", () => {
+  it("rejects wrong falcon PK size in verify", () => {
     const key = generateOnChainKey("sha256");
     const dest = new Uint8Array(32);
-    crypto.getRandomValues(dest);
-
-    const ix0 = buildRegistryVerifyInstruction(key, 1000n, 0n, dest);
-    const ix1 = buildRegistryVerifyInstruction(key, 1000n, 1n, dest);
-
-    // msgHash at offset 9..41 (1 tag + 8 amount)
-    const hash0 = ix0.slice(9, 41);
-    const hash1 = ix1.slice(9, 41);
-    assert.notDeepStrictEqual(hash0, hash1, "different nonces must produce different hashes");
+    assert.throws(() => buildRegistryVerifyInstruction(key, 1000n, 0n, dest, new Uint8Array(896)), /897/);
   });
 
-  it("different amounts produce different message hashes", () => {
+  it("same falcon PK always produces same pkCommitment", () => {
     const key = generateOnChainKey("sha256");
     const dest = new Uint8Array(32);
     crypto.getRandomValues(dest);
 
-    const ix0 = buildRegistryVerifyInstruction(key, 1000n, 0n, dest);
-    const ix1 = buildRegistryVerifyInstruction(key, 2000n, 0n, dest);
+    const ix0 = buildRegistryVerifyInstruction(key, 1000n, 0n, dest, fakeFalconPk);
+    const ix1 = buildRegistryVerifyInstruction(key, 1000n, 1n, dest, fakeFalconPk);
+
+    // pkCommitment at offset 9..41 is SHA-256(falconPk), same for both
+    const hash0 = ix0.slice(9, 41);
+    const hash1 = ix1.slice(9, 41);
+    assert.deepStrictEqual(hash0, hash1, "same PK must produce same commitment");
+  });
+
+  it("different falcon PKs produce different pkCommitments", () => {
+    const key = generateOnChainKey("sha256");
+    const dest = new Uint8Array(32);
+    crypto.getRandomValues(dest);
+    const otherPk = new Uint8Array(897);
+    crypto.getRandomValues(otherPk);
+
+    const ix0 = buildRegistryVerifyInstruction(key, 1000n, 0n, dest, fakeFalconPk);
+    const ix1 = buildRegistryVerifyInstruction(key, 1000n, 0n, dest, otherPk);
 
     const hash0 = ix0.slice(9, 41);
     const hash1 = ix1.slice(9, 41);
-    assert.notDeepStrictEqual(hash0, hash1, "different amounts must produce different hashes");
+    assert.notDeepStrictEqual(hash0, hash1, "different PKs must produce different commitments");
   });
 
   it("TX size with registry is under 4096 bytes", () => {
@@ -177,7 +198,7 @@ describe("FalconRegistry: verify instruction", () => {
     // is on-chain, so the TX only carries:
     // - 1 byte tag
     // - 8 bytes amount
-    // - 32 bytes msgHash
+    // - 32 bytes pkCommitment
     // - 256*64 = 16384 bytes sig+pk elements
     //
     // Wait. The Lamport sig itself is 16,384 bytes. That's way over 4096.

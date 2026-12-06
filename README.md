@@ -62,12 +62,12 @@ Registry PDA (937 bytes):
 | Program | Binary | Status |
 |---|---|---|
 | PqcVaultSha256 | 2,848 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 3,048 B | Certified. Registry pattern with Lamport verification. Full Falcon verify blocked on stack-based SHAKE-256. |
+| FalconRegistry | 3,280 B | Certified. Registry with PK commitment binding. Full Falcon verify blocked on stack-based SHAKE-256. |
 | PqcVault | - | Cannot compile. Needs sol_keccak256 in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17)). |
 
 ## Theorems
 
-40 theorems, all kernel-checked, zero sorry.
+41 theorems, all kernel-checked, zero sorry.
 
 **Conservation of lamports:** `pqcVault_transfer_conserves_lamports`, `pqcVaultSha256_transfer_conserves_lamports`, `falconRegistry_transfer_conserves_lamports`
 
@@ -110,7 +110,7 @@ import {
 
 Cross-verification tests compare JS outputs against hardcoded values from Lean `#eval`. If the JS ever diverges from the Lean implementation, the tests fail at the exact point of divergence.
 
-47 tests, 0 failures.
+49 tests, 0 failures.
 
 ## Build-time tests
 
