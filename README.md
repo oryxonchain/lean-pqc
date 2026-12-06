@@ -54,15 +54,18 @@ Registry PDA (1064 bytes):
 ```
 
 **Instructions:**
-- `0x00` Register: store authority + Falcon PK, initialize nonce
-- `0x01` Verify: check authority, run Falcon-512 verification (hashToPoint + pointwise mul + norm check), increment nonce, transfer
+- `0x00` InitRegistry: store authority pubkey, zero nonce
+- `0x01` Verify: full Falcon-512 verification (hashToPoint + pointwise mul + norm check), increment nonce, transfer
+- `0x02` WritePkChunk: write up to 512 bytes of prepared PK at an offset (call twice for full 1024-byte PK)
+
+WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on mainnet but not all devnet validators. On mainnet, register can be done in a single v1 transaction. On devnet, use InitRegistry + WritePkChunk x2. Mainnet testing is next.
 
 ## On-chain programs
 
 | Program | Binary | Status |
 |---|---|---|
 | PqcVaultSha256 | 2,848 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 11,840 B | Certified. Full Falcon-512 verification (SHAKE-256 + NTT mul + norm check). |
+| FalconRegistry | 12,216 B | Certified. Full Falcon-512 verification (SHAKE-256 + NTT mul + norm check). Deployed to devnet. |
 | PqcVault | - | Cannot compile. Needs sol_keccak256 in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17)). |
 
 ## Theorems
@@ -122,10 +125,11 @@ All hash and signature primitives tested at `#eval` time. CI catches any FAIL.
 
 ## What's next
 
-1. **Devnet deployment** of PqcVaultSha256 and FalconRegistry
-2. **ML-DSA NTT** from pq-crystals/dilithium to unblock ML-DSA e2e
-3. **SPHINCS+ reference vector test** to validate the full verify pipeline
-4. **Multi-block SHAKE-256** for messages > 96 bytes
+1. **Mainnet deployment** of FalconRegistry (v1 TXs, SIMD-0296)
+2. **End-to-end with real PQClean Falcon signature** on mainnet
+3. **ML-DSA NTT** from pq-crystals/dilithium to unblock ML-DSA e2e
+4. **SPHINCS+ reference vector test** to validate the full verify pipeline
+5. **Multi-block SHAKE-256** for messages > 96 bytes
 
 ## Building
 
