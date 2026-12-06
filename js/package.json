@@ -6,7 +6,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts test/solana.test.ts",
+    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts test/solana.test.ts test/falcon.test.ts test/registry.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

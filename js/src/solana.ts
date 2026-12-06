@@ -141,6 +141,100 @@ export function buildWithdrawInstruction(
 }
 
 /**
+ * Build instruction data for FalconRegistry register instruction.
+ * Stores a Falcon-512 public key in a PDA so transactions can reference
+ * the PDA (32 bytes) instead of passing the full 897-byte key inline.
+ *
+ * Layout: 1 byte (0x00 tag) + 897 bytes (Falcon-512 public key)
+ */
+export function buildRegistryRegisterInstruction(falconPk: Uint8Array): Uint8Array {
+  if (falconPk.length !== 897) {
+    throw new Error(`Falcon PK must be 897 bytes, got ${falconPk.length}`);
+  }
+  const ix = new Uint8Array(1 + 897);
+  ix[0] = 0x00; // register tag
+  ix.set(falconPk, 1);
+  return ix;
+}
+
+/**
+ * Build instruction data for FalconRegistry verify instruction.
+ * Reads the Falcon PK from registry PDA, verifies a Lamport SHA-256
+ * hash-chain signature, increments nonce, and transfers lamports.
+ *
+ * Layout: 1 byte (0x01 tag) + 8 bytes (amount) + 32 bytes (msgHash) + 256*64 bytes (sig+pk)
+ */
+export function buildRegistryVerifyInstruction(
+  key: LamportOnChainKey,
+  amount: bigint,
+  nonce: bigint,
+  destPubkey: Uint8Array
+): Uint8Array {
+  const innerIx = buildWithdrawInstruction(key, amount, nonce, destPubkey);
+  const ix = new Uint8Array(1 + innerIx.length);
+  ix[0] = 0x01; // verify tag
+  ix.set(innerIx, 1);
+  return ix;
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry register.
+ */
+export function buildRegistryRegisterIx(params: {
+  programId: Uint8Array;
+  authority: Uint8Array;
+  registryPda: Uint8Array;
+  falconPk: Uint8Array;
+  dummyAccount1?: Uint8Array; // parse4 requires 4 accounts
+  dummyAccount2?: Uint8Array;
+}): {
+  programId: Uint8Array;
+  keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  const dummy = new Uint8Array(32); // system program or any valid account
+  return {
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.registryPda, isSigner: false, isWritable: true },
+      { pubkey: params.dummyAccount1 || dummy, isSigner: false, isWritable: false },
+      { pubkey: params.dummyAccount2 || dummy, isSigner: false, isWritable: false },
+    ],
+    data: buildRegistryRegisterInstruction(params.falconPk),
+  };
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry verify+transfer.
+ */
+export function buildRegistryVerifyIx(params: {
+  programId: Uint8Array;
+  authority: Uint8Array;
+  registryPda: Uint8Array;
+  vault: Uint8Array;
+  dest: Uint8Array;
+  key: LamportOnChainKey;
+  amount: bigint;
+  nonce: bigint;
+}): {
+  programId: Uint8Array;
+  keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  return {
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.registryPda, isSigner: false, isWritable: true },
+      { pubkey: params.vault, isSigner: false, isWritable: true },
+      { pubkey: params.dest, isSigner: false, isWritable: true },
+    ],
+    data: buildRegistryVerifyInstruction(params.key, params.amount, params.nonce, params.dest),
+  };
+}
+
+/**
  * Build a TransactionInstruction-compatible object for PQ withdrawal.
  * Use with @solana/web3.js:
  *

@@ -7,5 +7,9 @@ export {
   publicKeyHash,
   buildWithdrawInstruction,
   buildPqVerifyInstruction,
+  buildRegistryRegisterInstruction,
+  buildRegistryVerifyInstruction,
+  buildRegistryRegisterIx,
+  buildRegistryVerifyIx,
 } from "./solana";
 export type { LamportOnChainKey, HashFunction } from "./solana";

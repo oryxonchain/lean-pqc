@@ -1,7 +1,5 @@
 import PqcExamples.KeccakVectors
 import PqcExamples.Shake256Vectors
-import PqcExamples.LamportDemo
-import PqcExamples.WinternitzDemo
 import PqcExamples.LamportRoundTrip
 import PqcExamples.WinternitzRoundTrip
 import PqcExamples.PqcVault
@@ -11,3 +9,4 @@ import PqcExamples.MultisigRoundTrip
 import PqcExamples.Sha256Vectors
 import PqcExamples.MlDsaTestVector
 import PqcExamples.SphincsTestVector
+import PqcExamples.FalconRegistry
