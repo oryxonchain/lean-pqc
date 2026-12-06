@@ -202,7 +202,8 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
     let pkHash := shake256 pkBytes 64
     let mu := shake256 (pkHash ++ msg) 64
     let w1Encoded := encodeW1 w1
-    let cTildeRecomputed := shake256 (mu ++ w1Encoded) 32
+        -- c_tilde is lambda/4 = 48 bytes for ML-DSA-65
+    let cTildeRecomputed := shake256 (mu ++ w1Encoded) 48
     -- Step 8: check c_tilde == c_tilde'
     sig.cTilde == cTildeRecomputed
 
