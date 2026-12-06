@@ -26,11 +26,11 @@ open LeanPqc.Hash
     uint16, rejects values >= q (12289). Continues until n = 512 coefficients
     are sampled.
 
-    We generate enough SHAKE-256 output upfront (conservatively 2048 bytes,
-    since expected draws per coefficient ~ 65536/12289 ~ 5.33, so 512 coeffs
-    need ~970 bytes on average, 2048 is safe). -/
+    We generate enough SHAKE-256 output upfront. Expected draws per coefficient
+    ~ 65536/12289 ~ 5.33, so 512 coeffs need ~2730 bytes on average.
+    4096 bytes provides comfortable headroom for worst-case rejection rates. -/
 def hashToPoint (salt : Array UInt8) (msg : Array UInt8) : Poly :=
-  let xofOutput := shake256 (salt ++ msg) 2048
+  let xofOutput := shake256 (salt ++ msg) 4096
   let coeffs := sampleCoeffs xofOutput 0 #[]
   { coeffs := coeffs }
 where
