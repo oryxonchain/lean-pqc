@@ -9,3 +9,5 @@ import PqcExamples.PqcVaultSha256
 import PqcExamples.FalconTestVector
 import PqcExamples.MultisigRoundTrip
 import PqcExamples.Sha256Vectors
+import PqcExamples.MlDsaTestVector
+import PqcExamples.SphincsTestVector
