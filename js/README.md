@@ -1,4 +1,4 @@
-# @lean-pqc/core
+# lean-pqc
 
 Post-quantum signature verification for Solana. Lamport, WOTS+, and Falcon-512.
 
@@ -7,7 +7,7 @@ Built from formally verified Lean 4 source ([oryxonchain/lean-pqc](https://githu
 ## Install
 
 ```
-npm install @lean-pqc/core
+npm install lean-pqc
 ```
 
 ## What's in the box
@@ -25,7 +25,7 @@ Lamport and WOTS+ include full key generation and signing. Falcon-512 is verific
 ### Lamport
 
 ```ts
-import { lamport } from '@lean-pqc/core'
+import { lamport } from 'lean-pqc'
 
 const sk = lamport.generatePrivateKey()
 const pk = lamport.derivePublicKey(sk)
@@ -39,7 +39,7 @@ lamport.verify(pk, sig, msg) // true
 ### WOTS+
 
 ```ts
-import { winternitz } from '@lean-pqc/core'
+import { winternitz } from 'lean-pqc'
 
 const sk = winternitz.generatePrivateKey()
 const pk = winternitz.derivePublicKey(sk)
@@ -55,7 +55,7 @@ winternitz.verify(pk, sig, msg) // true
 ### Falcon-512
 
 ```ts
-import { falcon } from '@lean-pqc/core'
+import { falcon } from 'lean-pqc'
 
 // hashToPoint: SHAKE-256 rejection sampling per Falcon spec
 const c = falcon.hashToPoint(salt, message)
@@ -67,7 +67,7 @@ const valid = falcon.verify(publicKey, signature, message)
 ### Solana TX builders
 
 ```ts
-import { generateOnChainKey, buildPqVerifyInstruction } from '@lean-pqc/core'
+import { generateOnChainKey, buildPqVerifyInstruction } from 'lean-pqc'
 
 // Generate a Lamport keypair for on-chain use
 const key = generateOnChainKey('sha256')
