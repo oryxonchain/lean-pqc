@@ -1,5 +1,5 @@
 {
-  "name": "@lean-pqc/core",
+  "name": "lean-pqc",
   "version": "0.3.0",
   "description": "Post-quantum signature key generation, signing, and verification for Solana",
   "main": "dist/index.js",
