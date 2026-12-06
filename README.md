@@ -104,7 +104,7 @@ PASS: SHA-256(64 zero bytes)
 
 **SPHINCS+ (6):** `h_decomposition`, `fors_leaves_per_tree`, `fors_total_leaves`, `pk_size`, `sig_size_128f`, `verification_fits_budget`
 
-**Multisig (6):** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `mlDsa_signer_dispatches`, `sphincs_signer_always_fails`, `verify_deterministic`
+**Multisig (6):** `no_sigs_no_approval`, `threshold_zero_always_met`, `falcon_signer_always_fails`, `mlDsa_signer_dispatches`, `sphincs_signer_dispatches`, `verify_deterministic`
 
 **Poko (1):** `all_schemes_fit_budget`
 

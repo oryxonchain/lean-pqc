@@ -11,6 +11,7 @@ import LeanPqc.Winternitz.Proofs
 import LeanPqc.Falcon.Types
 import LeanPqc.Falcon.Poly
 import LeanPqc.Falcon.Verify
+import LeanPqc.Falcon.Encoding
 import LeanPqc.Falcon.Proofs
 import LeanPqc.MlDsa.Types
 import LeanPqc.MlDsa.Poly
@@ -21,6 +22,7 @@ import LeanPqc.MlDsa.Proofs
 import LeanPqc.Sphincs.Types
 import LeanPqc.Sphincs.Hash
 import LeanPqc.Sphincs.Verify
+import LeanPqc.Sphincs.Encoding
 import LeanPqc.Sphincs.Proofs
 import LeanPqc.Keccak256
 import LeanPqc.Poko

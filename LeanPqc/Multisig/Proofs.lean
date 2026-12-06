@@ -6,6 +6,7 @@
 import LeanPqc.Multisig.Types
 import LeanPqc.Multisig.Verify
 import LeanPqc.MlDsa.Encoding
+import LeanPqc.Sphincs.Encoding
 
 namespace LeanPqc.Multisig
 
@@ -39,9 +40,10 @@ theorem mlDsa_signer_dispatches (pkData sigData msg : Array UInt8) :
     LeanPqc.MlDsa.verifyFromBytes pkData sigData msg := by
   simp [verifySigner]
 
-/-- SPHINCS+ signer always fails (explicitly unimplemented). -/
-theorem sphincs_signer_always_fails (pkData sigData msg : Array UInt8) :
-    verifySigner Scheme.sphincs pkData sigData msg = false := by
+/-- SPHINCS+ signer dispatches to full verification pipeline. -/
+theorem sphincs_signer_dispatches (pkData sigData msg : Array UInt8) :
+    verifySigner Scheme.sphincs pkData sigData msg =
+    LeanPqc.Sphincs.verifyFromBytes pkData sigData msg := by
   simp [verifySigner]
 
 end LeanPqc.Multisig
