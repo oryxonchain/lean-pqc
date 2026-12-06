@@ -142,65 +142,76 @@ export function buildWithdrawInstruction(
 
 /**
  * Build instruction data for FalconRegistry register instruction.
- * Stores a Falcon-512 public key in a PDA so transactions can reference
- * the PDA (32 bytes) instead of passing the full 897-byte key inline.
+ * Stores a prepared Falcon-512 public key (NTT form) in a PDA.
  *
- * Layout: 1 byte (0x00 tag) + 897 bytes (Falcon-512 public key)
+ * Layout: 1 byte (0x00 tag) + 1024 bytes (prepared PK, 512 x u16 LE)
+ * Use preparePubkey() + serializePreparedPk() from falcon-ntt.ts to
+ * transform a raw PK before calling this.
  */
-export function buildRegistryRegisterInstruction(falconPk: Uint8Array): Uint8Array {
-  if (falconPk.length !== 897) {
-    throw new Error(`Falcon PK must be 897 bytes, got ${falconPk.length}`);
+export function buildRegistryRegisterInstruction(preparedPkBytes: Uint8Array): Uint8Array {
+  if (preparedPkBytes.length !== 1024) {
+    throw new Error(`Prepared PK must be 1024 bytes, got ${preparedPkBytes.length}`);
   }
-  const ix = new Uint8Array(1 + 897);
+  const ix = new Uint8Array(1 + 1024);
   ix[0] = 0x00; // register tag
-  ix.set(falconPk, 1);
+  ix.set(preparedPkBytes, 1);
   return ix;
 }
 
 /**
  * Build instruction data for FalconRegistry verify instruction.
- * Hashes the Falcon PK with SHA-256 to create a commitment that the
- * on-chain program checks against the stored PK in the registry PDA.
- * This binds the Lamport signature to the specific Falcon key.
+ * Full Falcon-512 verification: hashToPoint + NTT pointwise mul + norm check.
  *
- * Layout: 1 byte (0x01 tag) + 8 bytes (amount) + 32 bytes (pkCommitment) + 256*64 bytes (sig+pk)
+ * Layout: 1 byte (0x01 tag) + 8 bytes (amount LE) + 40 bytes (salt)
+ *         + 8 bytes (msgLen LE) + variable (message) + 1024 bytes (s1 NTT form)
+ *
+ * Use serializeS1Ntt() from falcon-ntt.ts to NTT-transform s1 before calling.
  */
 export function buildRegistryVerifyInstruction(
-  key: LamportOnChainKey,
   amount: bigint,
-  nonce: bigint,
-  destPubkey: Uint8Array,
-  falconPk: Uint8Array
+  salt: Uint8Array,
+  message: Uint8Array,
+  s1NttBytes: Uint8Array
 ): Uint8Array {
-  if (falconPk.length !== 897) {
-    throw new Error(`Falcon PK must be 897 bytes, got ${falconPk.length}`);
+  if (salt.length !== 40) {
+    throw new Error(`Salt must be 40 bytes, got ${salt.length}`);
   }
-  const pkCommitment = sha256(falconPk);
-  const innerIx = buildWithdrawInstruction(key, amount, nonce, destPubkey);
-  // Replace msgHash (bytes 8..40 of innerIx) with pkCommitment
-  innerIx.set(pkCommitment, 8);
-  const ix = new Uint8Array(1 + innerIx.length);
+  if (s1NttBytes.length !== 1024) {
+    throw new Error(`s1 NTT must be 1024 bytes, got ${s1NttBytes.length}`);
+  }
+  if (message.length >= 96) {
+    throw new Error(`Message must be < 96 bytes for single-block SHAKE, got ${message.length}`);
+  }
+  // tag(1) + amount(8) + salt(40) + msgLen(8) + msg(var) + s1(1024)
+  const totalLen = 1 + 8 + 40 + 8 + message.length + 1024;
+  const ix = new Uint8Array(totalLen);
+  const view = new DataView(ix.buffer);
   ix[0] = 0x01; // verify tag
-  ix.set(innerIx, 1);
+  view.setBigUint64(1, amount, true); // LE
+  ix.set(salt, 9);
+  view.setBigUint64(49, BigInt(message.length), true); // LE
+  ix.set(message, 57);
+  ix.set(s1NttBytes, 57 + message.length);
   return ix;
 }
 
 /**
  * Build a TransactionInstruction-compatible object for FalconRegistry register.
+ * preparedPkBytes: 1024 bytes, NTT-form prepared PK from preparePubkey().
  */
 export function buildRegistryRegisterIx(params: {
   programId: Uint8Array;
   authority: Uint8Array;
   registryPda: Uint8Array;
-  falconPk: Uint8Array;
-  dummyAccount1?: Uint8Array; // parse4 requires 4 accounts
+  preparedPkBytes: Uint8Array;
+  dummyAccount1?: Uint8Array;
   dummyAccount2?: Uint8Array;
 }): {
   programId: Uint8Array;
   keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
   data: Uint8Array;
 } {
-  const dummy = new Uint8Array(32); // system program or any valid account
+  const dummy = new Uint8Array(32);
   return {
     programId: params.programId,
     keys: [
@@ -209,12 +220,13 @@ export function buildRegistryRegisterIx(params: {
       { pubkey: params.dummyAccount1 || dummy, isSigner: false, isWritable: false },
       { pubkey: params.dummyAccount2 || dummy, isSigner: false, isWritable: false },
     ],
-    data: buildRegistryRegisterInstruction(params.falconPk),
+    data: buildRegistryRegisterInstruction(params.preparedPkBytes),
   };
 }
 
 /**
  * Build a TransactionInstruction-compatible object for FalconRegistry verify+transfer.
+ * s1NttBytes: 1024 bytes, NTT-form s1 from serializeS1Ntt().
  */
 export function buildRegistryVerifyIx(params: {
   programId: Uint8Array;
@@ -222,10 +234,10 @@ export function buildRegistryVerifyIx(params: {
   registryPda: Uint8Array;
   vault: Uint8Array;
   dest: Uint8Array;
-  key: LamportOnChainKey;
   amount: bigint;
-  nonce: bigint;
-  falconPk: Uint8Array;
+  salt: Uint8Array;
+  message: Uint8Array;
+  s1NttBytes: Uint8Array;
 }): {
   programId: Uint8Array;
   keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
@@ -239,7 +251,7 @@ export function buildRegistryVerifyIx(params: {
       { pubkey: params.vault, isSigner: false, isWritable: true },
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
-    data: buildRegistryVerifyInstruction(params.key, params.amount, params.nonce, params.dest, params.falconPk),
+    data: buildRegistryVerifyInstruction(params.amount, params.salt, params.message, params.s1NttBytes),
   };
 }
 

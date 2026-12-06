@@ -42,27 +42,27 @@ Two Falcon signers in one v1 transaction with 2,700 bytes left for instructions.
 
 The registry program compiles to a 3,048-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation.
 
-**Current state:** The registry stores Falcon PKs and verifies withdrawals using SHA-256 Lamport hash chains (same pattern as PqcVaultSha256). Full Falcon on-chain verification (hashToPoint + poly mul + norm check) requires SHAKE-256 running inside sBPF. This needs a stack-based keccak-f1600 implementation using lean-svm primitives, since the pure Lean hash uses heap-allocated Arrays that lean-svm can't compile. Blueshift's solana-falcon512 crate does this in Rust. We need the equivalent in Lean. This is the next major piece of work.
+The registry runs full Falcon-512 verification on-chain: SHAKE-256 hashToPoint (via stack-based keccak-f1600) + NTT-domain pointwise polynomial multiplication + norm bound check. No placeholders. The public key is stored in NTT form (prepared offchain) so verification does 512 pointwise muls instead of schoolbook O(n^2).
 
 **Accounts layout:**
 
 ```
-Registry PDA (937 bytes):
-  [0..32]    authority ed25519 pubkey
-  [32..929]  897-byte Falcon-512 public key
-  [929..937] nonce (u64, anti-replay)
+Registry PDA (1064 bytes):
+  [0..32]      authority ed25519 pubkey
+  [32..1056]   1024-byte prepared Falcon PK (NTT form, 512 x u16 LE)
+  [1056..1064] nonce (u64, anti-replay)
 ```
 
 **Instructions:**
 - `0x00` Register: store authority + Falcon PK, initialize nonce
-- `0x01` Verify: check authority, verify signature, increment nonce, transfer
+- `0x01` Verify: check authority, run Falcon-512 verification (hashToPoint + pointwise mul + norm check), increment nonce, transfer
 
 ## On-chain programs
 
 | Program | Binary | Status |
 |---|---|---|
 | PqcVaultSha256 | 2,848 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 3,280 B | Certified. Registry with PK commitment binding. Full Falcon verify blocked on stack-based SHAKE-256. |
+| FalconRegistry | 11,840 B | Certified. Full Falcon-512 verification (SHAKE-256 + NTT mul + norm check). |
 | PqcVault | - | Cannot compile. Needs sol_keccak256 in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17)). |
 
 ## Theorems
@@ -110,7 +110,7 @@ import {
 
 Cross-verification tests compare JS outputs against hardcoded values from Lean `#eval`. If the JS ever diverges from the Lean implementation, the tests fail at the exact point of divergence.
 
-52 tests, 0 failures.
+59 tests, 0 failures.
 
 ## Build-time tests
 
@@ -122,11 +122,10 @@ All hash and signature primitives tested at `#eval` time. CI catches any FAIL.
 
 ## What's next
 
-1. **Stack-based keccak-f1600 for lean-svm** to unblock Falcon on-chain verification
+1. **Devnet deployment** of PqcVaultSha256 and FalconRegistry
 2. **ML-DSA NTT** from pq-crystals/dilithium to unblock ML-DSA e2e
 3. **SPHINCS+ reference vector test** to validate the full verify pipeline
-4. **Devnet deployment** of PqcVaultSha256 and FalconRegistry
-5. **Prepared Falcon pubkey** (pre-NTT, 1,024 bytes) stored in registry for faster verification
+4. **Multi-block SHAKE-256** for messages > 96 bytes
 
 ## Building
 
