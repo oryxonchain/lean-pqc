@@ -5,6 +5,7 @@ import PqcExamples.WinternitzDemo
 import PqcExamples.LamportRoundTrip
 import PqcExamples.WinternitzRoundTrip
 import PqcExamples.PqcVault
+import PqcExamples.PqcVaultSha256
 import PqcExamples.FalconTestVector
 import PqcExamples.MultisigRoundTrip
 import PqcExamples.Sha256Vectors

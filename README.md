@@ -35,7 +35,8 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
 | `LeanPqc.Poko` | Poko interface + scheme registry | All schemes registered, CU estimates, budget proof |
 | `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport + WOTS+ verification wired in. Falcon/ML-DSA/SPHINCS+ return false until e2e. |
-| `PqcExamples.PqcVault` | PQ-gated vault using lean-svm API | 256-element Lamport verification. Conservation of lamports proved. |
+| `PqcExamples.PqcVault` | PQ-gated vault (Keccak-256) | 256-element Lamport. Conservation proved. Awaits lean-svm sol_keccak256. |
+| `PqcExamples.PqcVaultSha256` | PQ-gated vault (SHA-256) | **Deployable via lean-svm.** Uses native sol_sha256. Conservation proved. |
 
 ### On Solana
 
@@ -116,7 +117,9 @@ PASS: SHA-256(64 zero bytes)
 
 PqcVault builds in Lean 4 and all proofs are kernel-checked. It uses the lean-svm `SolanaM` monad, `AccountView`, and `Input.parse3` APIs directly, following the same patterns as lean-svm's own Vault and AMM examples.
 
-**PqcVault cannot compile to sBPF and deploy on Solana yet.** The program requires `sol_keccak256`, which lean-svm does not model. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall. Our `sysKeccak256` model follows the identical interface as lean-svm's `sysSha256` and will be a drop-in replacement when the syscall lands.
+**PqcVaultSha256 is deployable today.** It uses lean-svm's native `sha256` syscall and can be compiled to sBPF. SHA-256 provides identical security to Keccak-256 for hash-chain verification (256-bit preimage resistance). SPHINCS+ (NIST FIPS 205) uses SHA-256 for the same purpose.
+
+The original PqcVault (Keccak-256 variant) cannot compile to sBPF yet. The program requires `sol_keccak256`, which lean-svm does not model. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall. Our `sysKeccak256` model follows the identical interface as lean-svm's `sysSha256` and will be a drop-in replacement when the syscall lands.
 
 PqcVault verifies all 256 Lamport signature elements (256-bit classical security, 128-bit quantum via Grover's bound). Each element requires one `sol_keccak256` call (~100 CU), totaling ~25,600 CU for full verification, well within Solana's 1.4M CU transaction budget.
 
