@@ -4,21 +4,29 @@
   on-chain in PDA accounts. Verifies Falcon-512 signatures using
   SHAKE-256 hashToPoint + NTT-domain polynomial multiplication + norm check.
 
-  Two instructions, determined by first byte of instruction data:
+  Instructions (first byte of IX data):
 
-  Instruction 0 (Register):
-    Accounts: [signer] authority, [writable] registry PDA (owned by program)
-    IX data: 1 byte (0x00) + 1024 bytes (prepared Falcon PK in NTT form, 512 x u16)
-    Stores in PDA data: authority pubkey (32B) + prepared PK (1024B) + nonce u64 (8B) = 1064 bytes
-    The PK is NTT-transformed offchain before registration.
+  0x00 - InitRegistry:
+    Writes authority pubkey, zeros nonce. Call once after createAccount.
+    Accounts: [signer] authority, [writable] registry PDA
+    IX data: 1 byte (0x00)
 
-  Instruction 1 (Verify):
-    Accounts: [signer] authority, [writable] registry PDA, [writable] vault, [writable] destination
-    IX data: 1 byte (0x01) + 8 bytes (amount) + 40 bytes (salt) + 8 bytes (msgLen)
-             + variable (message) + 1024 bytes (s1 in NTT form, 512 x u16)
-    Reads prepared PK from registry PDA.
-    Runs full Falcon-512 verification: hashToPoint + pointwise mul + sub + norm check.
-    Increments nonce, then transfers lamports from vault to destination.
+  0x01 - Verify:
+    Full Falcon-512 signature verification + transfer.
+    Accounts: [signer] authority, [writable] registry PDA, [writable] vault, [writable] dest
+    IX data: 1 (tag) + 8 (amount) + 40 (salt) + 8 (msgLen) + msg + 1024 (s1 NTT)
+
+  0x02 - WritePkChunk:
+    Write up to 512 bytes of prepared PK at a given offset. Call twice
+    (offset 0 with first 512 bytes, offset 512 with second 512 bytes)
+    to write the full 1024-byte prepared PK.
+    Accounts: [signer] authority, [writable] registry PDA
+    IX data: 1 (tag) + 2 (offset u16 LE) + up to 512 bytes of PK data
+
+  PDA layout (1064 bytes):
+    [0..32]      authority ed25519 pubkey
+    [32..1056]   prepared Falcon PK (NTT form, 512 x u16 LE)
+    [1056..1064] nonce (u64, anti-replay)
 -/
 import LeanSVM
 import LeanPqc.Falcon.SvmVerify
@@ -30,20 +38,10 @@ namespace PqcExamples.FalconRegistry
 
 /-! ### Constants -/
 
-/-- Size of prepared Falcon PK (NTT form): 512 x u16 = 1024 bytes. -/
 def preparedPkSize : Nat := 1024
-
-/-- Registry PDA data layout: authority (32) + prepared PK (1024) + nonce (8) = 1064. -/
 def registryDataSize : Nat := 1064
-
-/-- Offset where the prepared PK starts in registry PDA data. -/
 def pkOffset : UInt64 := 32
-
-/-- Offset where the nonce starts in registry PDA data. -/
 def nonceOffset : UInt64 := 1056
-
-/-- Register IX data size: 1 (tag) + 1024 (prepared PK). -/
-def registerIxDataSize : Nat := 1 + preparedPkSize
 
 /-! ### Transfer -/
 
@@ -55,11 +53,9 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   AccountView.setLamports fromAcc newFrom
   AccountView.setLamports toAcc newTo
 
-/-! ### Register Instruction -/
+/-! ### InitRegistry (0x00) -/
 
-/-- Register a prepared Falcon-512 public key (NTT form) in a PDA.
-    The PK must be NTT-transformed offchain before registration. -/
-@[inline] def processRegister (authority registry : AccountView) (ix : LeanSVM.ByteSlice)
+@[inline] def processInit (authority registry : AccountView)
     (progId : Ptr) : SolanaM Unit := do
   let signed ← AccountView.isSigner authority
   SolanaM.require signed Err.missingRequiredSignature
@@ -69,27 +65,17 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   SolanaM.require owned Err.illegalOwner
   let regLen ← AccountView.dataLen registry
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
-  SolanaM.require (ix.len >= registerIxDataSize.toUInt64) Err.invalidInstructionData
   let regData := AccountView.dataPtr registry
-  -- Copy authority pubkey (32 bytes)
   memcpy regData (AccountView.keyPtr authority) 32
-  -- Copy prepared PK (1024 bytes)
-  memcpy (regData + pkOffset) (ix.ptr + 1) preparedPkSize.toUInt64
-  -- Initialize nonce to 0
   storeU64 regData nonceOffset 0
-  log "lean-pqc: falcon pk registered (ntt form)"
+  log "lean-pqc: registry initialized"
 
-/-! ### Verify Instruction -/
+/-! ### WritePkChunk (0x02) -/
 
-/-- Verify a Falcon-512 signature and transfer lamports.
-    Runs full verification: hashToPoint + pointwise NTT mul + sub + norm check.
-    IX data: 1 (tag) + 8 (amount) + 40 (salt) + 8 (msgLen) + msg + 1024 (s1 NTT). -/
-@[inline] def processVerify (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice)
+@[inline] def processWriteChunk (authority registry : AccountView) (ix : LeanSVM.ByteSlice)
     (progId : Ptr) : SolanaM Unit := do
-  -- Authority must sign
   let signed ← AccountView.isSigner authority
   SolanaM.require signed Err.missingRequiredSignature
-  -- Registry PDA: writable (nonce increment), owned by program
   let regW ← AccountView.isWritable registry
   SolanaM.require regW Err.invalidAccountData
   let owned ← pubkeyEq (AccountView.ownerPtr registry) progId
@@ -100,37 +86,56 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   let regData := AccountView.dataPtr registry
   let authOk ← pubkeyEq regData (AccountView.keyPtr authority)
   SolanaM.require authOk Err.illegalOwner
-  -- Vault must be writable and owned by program
+  -- IX data: 1 (tag) + 2 (offset u16 LE) + chunk bytes
+  SolanaM.require (ix.len >= 4) Err.invalidInstructionData  -- at least tag + offset + 1 byte
+  let offsetLo ← loadU8 ix.ptr 1
+  let offsetHi ← loadU8 ix.ptr 2
+  let chunkOffset := offsetLo.toUInt64 ||| (offsetHi.toUInt64 <<< 8)
+  let chunkLen := ix.len - 3
+  -- Bounds check: offset + chunkLen must fit in PK area (1024 bytes)
+  SolanaM.require (chunkOffset + chunkLen <= preparedPkSize.toUInt64) Err.invalidInstructionData
+  SolanaM.require (chunkLen <= 512) Err.invalidInstructionData
+  -- Copy chunk to registry data at pkOffset + chunkOffset
+  memcpy (regData + pkOffset + chunkOffset) (ix.ptr + 3) chunkLen
+  log "lean-pqc: pk chunk written"
+
+/-! ### Verify (0x01) -/
+
+@[inline] def processVerify (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice)
+    (progId : Ptr) : SolanaM Unit := do
+  let signed ← AccountView.isSigner authority
+  SolanaM.require signed Err.missingRequiredSignature
+  let regW ← AccountView.isWritable registry
+  SolanaM.require regW Err.invalidAccountData
+  let owned ← pubkeyEq (AccountView.ownerPtr registry) progId
+  SolanaM.require owned Err.illegalOwner
+  let regLen ← AccountView.dataLen registry
+  SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
+  let regData := AccountView.dataPtr registry
+  let authOk ← pubkeyEq regData (AccountView.keyPtr authority)
+  SolanaM.require authOk Err.illegalOwner
   let vaultW ← AccountView.isWritable vault
   SolanaM.require vaultW Err.invalidAccountData
   let vaultOwned ← pubkeyEq (AccountView.ownerPtr vault) progId
   SolanaM.require vaultOwned Err.illegalOwner
-  -- Dest must be writable
   let destW ← AccountView.isWritable dest
   SolanaM.require destW Err.invalidAccountData
-  -- Vault and dest must be different
   let sameAcc ← pubkeyEq (AccountView.keyPtr vault) (AccountView.keyPtr dest)
   SolanaM.require (!sameAcc) Err.invalidArgument
-  -- Parse IX data: tag(1) + amount(8) + salt(40) + msgLen(8) + msg(var) + s1(1024)
-  SolanaM.require (ix.len >= 1081) Err.invalidInstructionData  -- minimum: 1+8+40+8+0+1024
+  SolanaM.require (ix.len >= 1081) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 1
   let saltPtr := ix.ptr + 9
   let msgLen ← loadU64 ix.ptr 49
-  SolanaM.require (msgLen < 96) Err.invalidInstructionData  -- single-block SHAKE limit
+  SolanaM.require (msgLen < 96) Err.invalidInstructionData
   let msgPtr := ix.ptr + 57
   let s1Ntt := ix.ptr + 57 + msgLen
-  -- Verify total IX size covers s1
   SolanaM.require (ix.len >= 57 + msgLen + 1024) Err.invalidInstructionData
-  -- Prepared PK in registry at regData + pkOffset
   let hNtt := regData + pkOffset
-  -- Full Falcon-512 verification
   let valid ← falconVerifyNtt hNtt s1Ntt saltPtr msgPtr msgLen
   SolanaM.require valid Err.invalidArgument
-  -- Increment nonce
   let nonce ← loadU64 regData nonceOffset
   let newNonce ← checkedAdd64 nonce 1
   storeU64 regData nonceOffset newNonce
-  -- Transfer
   transferLamports vault dest amount
   log "lean-pqc: falcon-512 verified, transfer ok"
 
@@ -141,9 +146,11 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   SolanaM.require (ix.len >= 1) Err.invalidInstructionData
   let tag ← loadU8 ix.ptr
   if tag == 0 then
-    processRegister authority registry ix progId
+    processInit authority registry progId
   else if tag == 1 then
     processVerify authority registry vault dest ix progId
+  else if tag == 2 then
+    processWriteChunk authority registry ix progId
   else
     SolanaM.fail Err.invalidInstructionData
 
@@ -166,10 +173,7 @@ theorem falconRegistry_transfer_conserves_lamports
   unfold checkedSub64 checkedAdd64 SolanaM.require SolanaM.fail
   unfold rawLoadU64 rawStoreU64
   simp only [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, hsuff, hnoovf, decide_true, ↓reduceIte]
-  have hdisjSym :
-      (toAcc + ABI.accLamportsOffset) + 8 ≤ (fromAcc + ABI.accLamportsOffset) ∨
-      (fromAcc + ABI.accLamportsOffset) + 8 ≤ (toAcc + ABI.accLamportsOffset) :=
-    hdisj.symm
+  have hdisjSym :=  hdisj.symm
   rw [SvmState.readU64_writeU64_same,
       SvmState.readU64_writeU64_disjoint _ _ _ _ hdisjSym hb ha,
       SvmState.readU64_writeU64_same]
