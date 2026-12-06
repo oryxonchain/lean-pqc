@@ -27,9 +27,12 @@ open LeanPqc.Hash
 /-! ### SHAKE-128 based sampling (FIPS 204 Section 8.3) -/
 
 /-- RejNTTPoly: sample a polynomial from SHAKE-128 output via 3-byte
-    rejection sampling. FIPS 204 Algorithm 30. -/
+    rejection sampling. FIPS 204 Algorithm 14 (CoeffFromThreeBytes) +
+    Algorithm 30 (RejNTTPoly).
+    Each 3-byte group yields one 23-bit candidate: z = b0 + 2^8*b1 + 2^16*(b2 & 127).
+    Accept if z < q. -/
 def rejNttPoly (seed : Array UInt8) : Poly :=
-  let xofOutput := shake128 seed (3 * 512)
+  let xofOutput := shake128 seed (3 * 1024)
   sampleCoeffs xofOutput 0 #[] xofOutput.size
 where
   sampleCoeffs (xof : Array UInt8) (pos : Nat) (acc : Array Int) (fuel : Nat) : Poly :=
@@ -44,11 +47,10 @@ where
         let b0 := (xof.getD pos 0).toNat
         let b1 := (xof.getD (pos + 1) 0).toNat
         let b2 := (xof.getD (pos + 2) 0).toNat
-        let d1 := b0 + 256 * (b1 % 16)
-        let d2 := b1 / 16 + 16 * b2
-        let acc' := if d1 < q then acc.push d1 else acc
-        let acc'' := if acc'.size < n && d2 < q then acc'.push d2 else acc'
-        sampleCoeffs xof (pos + 3) acc'' fuel'
+        -- FIPS 204 CoeffFromThreeBytes: 23-bit candidate
+        let z := b0 + (b1 <<< 8) + ((b2 &&& 0x7F) <<< 16)
+        let acc' := if z < q then acc.push z else acc
+        sampleCoeffs xof (pos + 3) acc' fuel'
 
 /-- ExpandA: generate k x l matrix A from seed rho.
     A[i][j] = RejNTTPoly(rho || j || i). FIPS 204 Algorithm 32. -/

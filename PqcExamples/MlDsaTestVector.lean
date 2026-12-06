@@ -86,8 +86,14 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
   match decodeSig tv_sig with
   | some sig =>
     IO.println s!"z norm ok: {checkZNorm sig.z}, hint ok: {checkHintWeight sig.h}"
-    IO.println s!"c_tilde[0..4]: {(List.range 4).map fun i => (sig.cTilde.getD i 0).toNat}"
-    IO.println s!"z[0][0..2]: {(List.range 2).map fun i => (sig.z.polys.getD 0 Poly.zero).coeffs.getD i 0}"
+    -- Python ref: z[0] first 4 = [-449433, -295704, -306833, 329347]
+    let z0first4 := (List.range 4).map fun i => (sig.z.polys.getD 0 Poly.zero).coeffs.getD i 0
+    IO.println s!"z[0] first 4: {z0first4}"
+    let pyRef : List Int := [-449433, -295704, -306833, 329347]
+    if z0first4 == pyRef then
+      IO.println "MATCH: z decoding matches Python"
+    else
+      IO.println "MISMATCH: z decoding diverges from Python"
   | none => IO.println "FAIL: decode failed"
 
 -- Debug: test SampleInBall output against Python
@@ -127,6 +133,76 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
         let abs := if c >= 0 then c else -c
         if abs > mx2 then abs else mx2) mx) (0 : Int)
     IO.println s!"z inf norm: {zMax} (must be < gamma1-beta={gamma1 - beta})"
+
+-- Debug: check ExpandA[0][0] first 4 coefficients
+#eval do
+  match decodePK tv_pk with
+  | none => IO.println "FAIL"
+  | some pk =>
+    let a := expandA pk.rho
+    let a00 := (a.getD 0 #[]).getD 0 Poly.zero
+    let first4 := (List.range 4).map fun i => a00.coeffs.getD i 0
+    IO.println s!"A[0][0] first 4: {first4}"
+    -- Python ref (FIPS 204 CoeffFromThreeBytes): [6895746, 7047513, 4025168, 4938290]
+    let pyRef : List Int := [6895746, 7047513, 4025168, 4938290]
+    if first4 == pyRef then
+      IO.println "MATCH: ExpandA matches Python"
+    else
+      IO.println "MISMATCH: ExpandA diverges from Python"
+
+-- Debug: check A[0][0] * z[0] (single poly mul)
+#eval do
+  match decodePK tv_pk, decodeSig tv_sig with
+  | some pk, some sig =>
+    let a := expandA pk.rho
+    let a00 := (a.getD 0 #[]).getD 0 Poly.zero
+    let z0 := sig.z.polys.getD 0 Poly.zero
+    let prod := Poly.mul a00 z0
+    let first4 := (List.range 4).map fun i => prod.coeffs.getD i 0
+    IO.println s!"A00*z0 first 4: {first4}"
+    -- Python ref (correct ExpandA): [6025715, 7338909, 1064343, 3119933]
+    let pyRef : List Int := [6025715, 7338909, 1064343, 3119933]
+    if first4 == pyRef then
+      IO.println "MATCH: Poly.mul matches Python schoolbook"
+    else
+      IO.println "MISMATCH: Poly.mul diverges from Python"
+  | _, _ => IO.println "FAIL"
+
+-- Debug: check decompose against Python reference
+#eval do
+  let test_val : Int := 7813897
+  let (a1, a0) := decompose test_val
+  IO.println s!"decompose({test_val}) = ({a1}, {a0})"
+  -- Python ref: (15, -42743)
+  if a1 == 15 && a0 == -42743 then
+    IO.println "MATCH: decompose matches Python"
+  else
+    IO.println "MISMATCH: decompose diverges from Python"
+
+-- Debug: check t1 decoding and scaling
+#eval do
+  match decodePK tv_pk with
+  | none => IO.println "FAIL"
+  | some pk =>
+    let t1_0 := pk.t1.polys.getD 0 Poly.zero
+    let first4 := (List.range 4).map fun i => t1_0.coeffs.getD i 0
+    IO.println s!"t1[0] first 4: {first4}"
+    -- Python ref: [313, 978, 701, 3]
+    let pyRef : List Int := [313, 978, 701, 3]
+    if first4 == pyRef then
+      IO.println "MATCH: t1 decoding matches Python"
+    else
+      IO.println "MISMATCH: t1 decoding diverges"
+    let scaled := scaleByPow2d pk.t1
+    let s0 := scaled.polys.getD 0 Poly.zero
+    let sfirst4 := (List.range 4).map fun i => s0.coeffs.getD i 0
+    IO.println s!"t1[0]*2^13 first 4: {sfirst4}"
+    -- Python ref: [2564096, 8011776, 5742592, 24576]
+    let pyScaled : List Int := [2564096, 8011776, 5742592, 24576]
+    if sfirst4 == pyScaled then
+      IO.println "MATCH: scaleByPow2d matches Python"
+    else
+      IO.println "MISMATCH: scaleByPow2d diverges"
 
 -- Test: full verification
 #eval do

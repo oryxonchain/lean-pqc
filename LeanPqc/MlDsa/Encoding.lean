@@ -57,12 +57,12 @@ where
     ) (0 : Nat)
     (val : Int)
 
-/-- Unpack signed values centered around 0.
-    Each value is stored as (center - value) where center = gamma1.
-    So to decode: value = gamma1 - raw_value. -/
+/-- Unpack signed values using BitPack encoding (FIPS 204 Algorithm 18).
+    Each value z is stored as (z + (center - 1)) as an unsigned integer.
+    To decode: z = raw - (center - 1) = raw - center + 1. -/
 def unpackSigned (data : Array UInt8) (start : Nat) (bits count center : Nat) : Array Int :=
   let raw := unpackUnsigned data start bits count
-  raw.map fun v => (center : Int) - v
+  raw.map fun v => v - ((center : Int) - 1)
 
 /-! ### Public key deserialization -/
 
