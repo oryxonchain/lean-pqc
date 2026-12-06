@@ -4,7 +4,7 @@
 
 Formally verified post-quantum signature verifiers for Solana, written in Lean 4. Designed for [pokos](https://x.com/toly) (programmable owned key operations), multisig cold storage, and standalone PQ-gated programs.
 
-Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms.
+Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms. Zero `partial def`.
 
 ## Why
 
@@ -18,9 +18,9 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 
 | Module | Scheme | Standard | Sig Size | PK Size | Security | Status |
 |---|---|---|---|---|---|---|
-| `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Poly arithmetic, SHAKE-256 hashToPoint, norm check. Reference test vector verified. |
-| `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Full verification pipeline: ExpandA, SampleInBall, UseHint, HighBits/LowBits decomposition, w1 encoding, c_tilde recomputation. |
-| `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Full verification pipeline: SHA-256 tweakable hash, ADRS, WOTS+ chains, FORS trees, Merkle auth paths, hypertree. |
+| `LeanPqc.Falcon` | Falcon-512 | FIPS 206 | ~666 B | 897 B | 128/103-bit | Full e2e verification passing. hashToPoint + poly mul + norm check cross-verified against reference. |
+| `LeanPqc.MlDsa` | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | 192/128-bit | Full pipeline implemented. ExpandA, SampleInBall, UseHint, decompose confirmed correct. NTT multiply needed for e2e. |
+| `LeanPqc.Sphincs` | SPHINCS+-SHA2-128f | FIPS 205 | 17,088 B | 32 B | 128/128-bit | Full pipeline implemented. SHA-256 tweakable hash, ADRS, WOTS+ chains, FORS trees, Merkle auth paths, hypertree. Testing in progress. |
 | `LeanPqc.Lamport` | Lamport | - | 8,192 B | 16,384 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 | `LeanPqc.Winternitz` | WOTS+ w=16 | - | 2,144 B | 2,144 B | 256/128-bit | Complete. Correctness proved, round-trip tested. |
 
@@ -28,15 +28,15 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 
 | Module | What | Status |
 |---|---|---|
-| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | 11 NIST vectors verified |
-| `LeanPqc.Hash.Sha256` | Pure SHA-256 (FIPS 180-4) | 9 NIST vectors verified. Used by SPHINCS+ tweakable hash |
-| `LeanPqc.Hash.Shake128` | SHAKE-128 XOF (FIPS 202) | Used by ML-DSA ExpandA |
-| `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified |
-| `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
-| `LeanPqc.Poko` | Poko interface + scheme registry | All schemes registered, CU estimates, budget proof |
-| `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport, WOTS+, ML-DSA, SPHINCS+ wired in. Falcon needs compressed sig decoder. |
+| `LeanPqc.Hash.Keccak256` | Pure Keccak-256 (FIPS 202) | 11 NIST vectors verified. Termination proved. |
+| `LeanPqc.Hash.Sha256` | Pure SHA-256 (FIPS 180-4) | 9 NIST vectors verified. Used by SPHINCS+ tweakable hash. |
+| `LeanPqc.Hash.Shake128` | SHAKE-128 XOF (FIPS 202) | Used by ML-DSA ExpandA. Termination proved. |
+| `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified. Termination proved. |
+| `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern. |
+| `LeanPqc.Poko` | Poko interface + scheme registry | All schemes registered, CU estimates, budget proof. |
+| `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport, WOTS+, ML-DSA, SPHINCS+ wired in. |
 | `PqcExamples.PqcVault` | PQ-gated vault (Keccak-256) | 256-element Lamport. Conservation proved. Awaits lean-svm sol_keccak256. |
-| `PqcExamples.PqcVaultSha256` | PQ-gated vault (SHA-256) | **Deployable via lean-svm.** Uses native sol_sha256. Conservation proved. |
+| `PqcExamples.PqcVaultSha256` | PQ-gated vault (SHA-256) | **Compiled to sBPF via lean-svm.** 2,848 bytes, certified. Ready to deploy. |
 
 ### On Solana
 
@@ -57,7 +57,7 @@ For cold storage, Toly recommends a multisig with 3 different PQC schemes that r
 
 ## Build-time tests
 
-All hash and signature primitives are tested at `#eval` time against reference vectors.
+All hash and signature primitives are tested at `#eval` time against reference vectors. CI catches any test that prints FAIL.
 
 **Passing:**
 - Keccak-256: 11 NIST vectors
@@ -65,14 +65,13 @@ All hash and signature primitives are tested at `#eval` time against reference v
 - SHAKE-256: 2 NIST vectors
 - Lamport: sign-then-verify round-trip + wrong message rejection
 - WOTS+: sign-then-verify round-trip + wrong message rejection
-- Falcon-512: norm check (precomputed s0/s1), test vector dimensions
+- Falcon-512: full e2e verification (hashToPoint + poly mul + norm check), norm check, dimensions
 - Multisig: 2-of-2 (Lamport + WOTS+), threshold rejection, wrong message rejection
-- ML-DSA-65: PK decode, sig decode, size checks
+- ML-DSA-65: PK decode, sig decode, size checks, tr/mu match reference, z decode match, ExpandA match
 - SPHINCS+: PK decode, sig decode, size checks
 
 **In progress:**
-- Falcon-512 full e2e verification (hashToPoint + poly mul pipeline -- debugging against reference)
-- ML-DSA-65 full verification (pipeline runs, needs debugging against reference)
+- ML-DSA-65 full verification (needs NTT multiply, all individual components confirmed correct)
 - SPHINCS+ full verification (decode works, full verify not yet tested against reference)
 
 ## Theorems
@@ -97,51 +96,42 @@ All hash and signature primitives are tested at `#eval` time against reference v
 
 **PqcVault (2):** `pqcVault_transfer_conserves_lamports`, `pqcVaultSha256_transfer_conserves_lamports`
 
-## Deployment status
+## Deployment
 
-PqcVault builds in Lean 4 and all proofs are kernel-checked. It uses the lean-svm `SolanaM` monad, `AccountView`, and `Input.parse3` APIs directly, following the same patterns as lean-svm's own Vault and AMM examples.
+PqcVaultSha256 has been compiled to sBPF using lean-svm's compiler: a 2,848-byte Solana sBPF v3 ELF64 binary (291 instructions, zero heap allocation), certified at all 3 compiler levels (lowering, optimization, refinement). Ready to deploy to devnet/mainnet.
 
-**PqcVaultSha256 has been compiled to sBPF.** Using lean-svm's compiler, PqcVaultSha256 produces a 2,848-byte Solana sBPF v3 ELF64 binary (291 instructions, zero heap allocation), certified at all 3 compiler levels (lowering, optimization, refinement). The shipped binary matches the certified ELF byte for byte. Ready to deploy to devnet/mainnet.
-
-SHA-256 provides identical security to Keccak-256 for hash-chain verification (256-bit preimage resistance). SPHINCS+ (NIST FIPS 205) uses SHA-256 for the same purpose.
-
-The original PqcVault (Keccak-256 variant) cannot compile to sBPF yet. The program requires `sol_keccak256`, which lean-svm does not model. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall. Our `sysKeccak256` model follows the identical interface as lean-svm's `sysSha256` and will be a drop-in replacement when the syscall lands.
-
-PqcVault verifies all 256 Lamport signature elements (256-bit classical security, 128-bit quantum via Grover's bound). Each element requires one `sol_keccak256` call (~100 CU), totaling ~25,600 CU for full verification, well within Solana's 1.4M CU transaction budget.
+The original PqcVault (Keccak-256 variant) cannot compile to sBPF yet. lean-svm does not model `sol_keccak256`. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall.
 
 ## JavaScript library
 
 ```
-npm install @oryxonchain/lean-pqc --registry=https://npm.pkg.github.com
+npm install lean-pqc
 ```
 
 ```typescript
-import { lamport, winternitz } from '@oryxonchain/lean-pqc'
+import { lamport, winternitz, falcon } from 'lean-pqc'
 
-// Generate keys (use generatePrivateKeyFromSeed for deterministic testing)
+// Lamport
 const sk = lamport.generatePrivateKey()
 const pk = lamport.derivePublicKey(sk)
+const sig = lamport.sign(sk, new Uint8Array([1, 2, 3]))
+lamport.verify(pk, sig, new Uint8Array([1, 2, 3])) // true
 
-// Sign and verify
-const msg = new Uint8Array([1, 2, 3])
-const sig = lamport.sign(sk, msg)
-lamport.verify(pk, sig, msg) // true
+// WOTS+ (3.8x smaller signatures)
+const wsk = winternitz.generatePrivateKey()
+const wpk = winternitz.derivePublicKey(wsk)
+const wsig = winternitz.sign(wsk, new Uint8Array([1, 2, 3]))
+winternitz.verify(wpk, wsig, new Uint8Array([1, 2, 3])) // true
 
-// Serialize for on-chain submission
-const sigBytes = lamport.serializeSignature(sig) // 8192 bytes
+// Falcon-512 verification
+const valid = falcon.verify(publicKey, signature, message)
 ```
 
-WOTS+ works the same way with 3.8x smaller signatures (2,144 vs 8,192 bytes).
-
-### Cross-verification
-
-The JS library implements the same algorithms as the formally verified Lean code. To confirm they produce identical outputs for the same inputs, run:
+The JS library implements the same algorithms as the formally verified Lean code. Cross-verification tests use fixed seeds and compare outputs against hardcoded values from Lean `#eval`. If the JS ever diverges from the Lean implementation, the tests fail.
 
 ```
 cd js && npm test
 ```
-
-The cross-verification test uses fixed seeds, generates keys, signs known messages, and compares resulting hashes, public keys, and signatures against hardcoded values derived from Lean `#eval` output. If the JS library ever diverges from the Lean implementation, this test fails.
 
 ## Building
 
@@ -154,48 +144,6 @@ lake build
 
 First build fetches lean-svm (~10 min on the compiler/verify modules). Subsequent builds are incremental.
 
-## lean-svm
-
-Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependency. Uses the `SolanaM` monad, `SvmState`, and `AccountView` APIs directly.
-
-## Roadmap
-
-- [x] Keccak-256 pure implementation (11 NIST vectors)
-- [x] SHAKE-256 XOF (NIST vectors)
-- [x] Lamport signatures with correctness proof
-- [x] WOTS+ signatures with correctness proof
-- [x] Falcon-512 poly arithmetic + SHAKE-256 hashToPoint
-- [x] ML-DSA-65 types, poly arithmetic, parameter proofs
-- [x] SPHINCS+-SHA2-128f types, structural verification, parameter proofs
-- [x] Poko interface + scheme registry with CU budget proof
-- [x] Multi-scheme multisig (all 5 PQC schemes)
-- [x] lean-svm dependency integration
-- [x] PqcVault (256-element Lamport, conservation proof)
-- [x] JavaScript signing library (Lamport + WOTS+)
-- [x] Cross-verification: JS outputs match Lean `#eval` outputs
-- [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
-- [x] Falcon-512 test vector from reference implementation (norm check verified)
-- [x] Falcon-512 full end-to-end verification (hashToPoint + poly mul + norm check at #eval)
-- [x] ML-DSA-65 full verification pipeline (ExpandA, SampleInBall, UseHint, Decompose, w1 encoding, c_tilde recomputation)
-- [x] SPHINCS+-SHA2-128f full verification (SHA-256 tweakable hash, ADRS, FORS, XMSS, hypertree)
-- [x] Multisig round-trip test (2-of-2 Lamport + WOTS+, threshold rejection, wrong message rejection)
-- [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
-- [x] PqcVaultSha256 compiled to sBPF via lean-svm (2,848 B, CERTIFIED)
-- [ ] Deploy PqcVaultSha256 to devnet
-- [ ] Deploy to mainnet
-- [ ] Publish JS library to npm
-
-## Prior art
-
-- [blueshift](https://x.com/blueshift): Falcon and Winternitz in Rust for Solana (no proofs)
-- [SIMD-0461](https://github.com/solana-foundation/solana-improvement-documents/pull/461): Falcon syscall proposal (closed)
-- [lean-svm](https://github.com/aeyakovenko/lean-svm): The Lean 4 to sBPF compiler and verification SDK
-- [percolator-lean](https://github.com/aeyakovenko/percolator-lean): Formally verified perps DEX on lean-svm
-
 ## License
 
 Apache-2.0
-
-## Support
-
-6UAfpWxmzmGqaFn6fswKKQtVua7PpCzZ9a9cAC8uwnKZ
