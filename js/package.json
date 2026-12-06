@@ -6,7 +6,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts",
+    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts test/solana.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -24,7 +24,8 @@
     "directory": "js"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
