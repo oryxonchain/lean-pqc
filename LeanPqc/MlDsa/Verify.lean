@@ -59,22 +59,46 @@ def expandA (rho : Array UInt8) : Array (Array Poly) :=
 
 /-! ### SampleInBall (FIPS 204 Algorithm 31) -/
 
+/-- Rejection sampling: draw bytes from xof starting at pos,
+    reject values >= bound, return (accepted value, new pos).
+    Uses fuel to prove termination. -/
+private def rejLoop (xof : Array UInt8) (pos bound fuel : Nat) : Nat × Nat :=
+  match fuel with
+  | 0 => (0, pos)  -- fallback: should never happen with enough XOF output
+  | fuel' + 1 =>
+    let sample := (xof.getD pos 0).toNat
+    if sample < bound then (sample, pos + 1)
+    else rejLoop xof (pos + 1) bound fuel'
+
 /-- SampleInBall: generate challenge polynomial c from c_tilde.
     c has exactly tau = 49 nonzero coefficients, each +1 or -1.
-    Uses SHAKE-256 for rejection sampling of positions. -/
+    FIPS 204 Algorithm 31: first 8 bytes of SHAKE-256 output provide
+    sign bits, then rejection sampling for positions.
+    For each index i from n-tau to n-1:
+      draw bytes from XOF, reject values >= i+1, use accepted value as j.
+      Swap coefficients at positions i and j, set c[j] = ±1 based on sign bit. -/
 def sampleInBall (cTilde : Array UInt8) : Poly :=
+  -- Generate enough XOF output: 8 sign bytes + rejection samples
+  -- Worst case: tau positions, each needing multiple draws. 1024 is generous.
   let xofOutput := shake256 cTilde 1024
   let initCoeffs := Array.replicate n (0 : Int)
+  -- First 8 bytes encode sign bits (tau = 49, need 49 sign bits = 7 bytes,
+  -- but FIPS 204 uses 8 bytes = 64 bits for lambda/4 = 48..64 range)
+  let signBits := xofOutput.extract 0 8
   let (coeffs, _) := List.range tau |>.foldl (fun (coeffs, pos) idx =>
     let i := n - tau + idx
-    let jByte := (xofOutput.getD pos 0).toNat
-    let j := jByte % (i + 1)
-    let signByte := (xofOutput.getD (pos + 1) 0).toNat
-    let sign : Int := if signByte % 2 == 0 then 1 else -1
+    -- Rejection sampling: find j in [0, i] uniformly
+    let (j, pos') := rejLoop xofOutput pos (i + 1) (xofOutput.size - pos)
+    -- Sign from the pre-extracted sign bits
+    let signByteIdx := idx / 8
+    let signBitIdx := idx % 8
+    let signByte := (signBits.getD signByteIdx 0).toNat
+    let sign : Int := if (signByte >>> signBitIdx) &&& 1 == 0 then 1 else -1
+    -- Fisher-Yates swap: c[i] = c[j], c[j] = ±1
     let cj := coeffs.getD j 0
-    let coeffs' := coeffs.setIfInBounds i cj |>.setIfInBounds j (sign * 1)
-    (coeffs', pos + 2)
-  ) (initCoeffs, 0)
+    let coeffs' := coeffs.setIfInBounds i cj |>.setIfInBounds j sign
+    (coeffs', pos')
+  ) (initCoeffs, 8)  -- start sampling after 8 sign bytes
   { coeffs := coeffs }
 
 /-! ### Verification -/
@@ -130,23 +154,30 @@ def encodeW1 (w1 : PolyVec) : Array UInt8 :=
     acc ++ polyBytes
   ) #[]
 
-/-- Verify an ML-DSA-65 signature.
-    Full FIPS 204 Algorithm 3 implementation.
+/-- Serialize a public key back to bytes for hashing.
+    PK = rho (32 bytes) || t1_packed (1920 bytes).
+    t1 coefficients are unsigned 10-bit values packed little-endian. -/
+def serializePK (pk : PublicKey) : Array UInt8 :=
+  let t1Bytes := pk.t1.polys.foldl (fun acc p =>
+    -- Pack n=256 coefficients at 10 bits each = 320 bytes per poly
+    let polyBytes := List.range (n / 4) |>.foldl (fun a group =>
+      -- Pack 4 coefficients into 5 bytes (4 * 10 = 40 bits)
+      let c0 := (p.coeffs.getD (group * 4) 0).toNat % 1024
+      let c1 := (p.coeffs.getD (group * 4 + 1) 0).toNat % 1024
+      let c2 := (p.coeffs.getD (group * 4 + 2) 0).toNat % 1024
+      let c3 := (p.coeffs.getD (group * 4 + 3) 0).toNat % 1024
+      let b0 := (c0 &&& 0xFF).toUInt8
+      let b1 := (((c0 >>> 8) ||| (c1 <<< 2)) &&& 0xFF).toUInt8
+      let b2 := (((c1 >>> 6) ||| (c2 <<< 4)) &&& 0xFF).toUInt8
+      let b3 := (((c2 >>> 4) ||| (c3 <<< 6)) &&& 0xFF).toUInt8
+      let b4 := ((c3 >>> 2) &&& 0xFF).toUInt8
+      a ++ #[b0, b1, b2, b3, b4]
+    ) #[]
+    acc ++ polyBytes
+  ) #[]
+  pk.rho ++ t1Bytes
 
-    Steps:
-    1. Check ||z||_inf < gamma1 - beta
-    2. Check hint weight <= omega
-    3. Expand A from rho via SHAKE-128
-    4. Compute c from c_tilde via SampleInBall
-    5. Compute w'_approx = A*z - c*t1*2^d
-    6. Apply UseHint(h, w'_approx) to get w'_1
-    7. Compute c_tilde' = H(mu || encode(w'_1))
-    8. Check c_tilde == c_tilde'
-
-    Note: step 7 requires mu = H(H(pk) || msg) which needs the
-    serialized public key. The msg parameter here would need to be
-    replaced with the pre-computed mu for a complete implementation.
-    For now, we compute through step 6 and compare c_tilde at step 8. -/
+/-- Verify an ML-DSA-65 signature. Full FIPS 204 Algorithm 3 implementation. -/
 def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
   -- Step 1: check z norm bound
   if !checkZNorm sig.z then false
@@ -166,9 +197,9 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
     let w1 := useHintVec wApprox sig.h
     -- Step 7: compute c_tilde' = H(mu || encode(w1))
     -- mu = SHAKE-256(SHAKE-256(pk_bytes, 64) || msg, 64)
-    -- For a complete implementation, pk_bytes serialization is needed.
-    -- We compute mu from rho as an approximation for now.
-    let pkHash := shake256 pk.rho 64
+    -- FIPS 204: pk_bytes is the full serialized public key
+    let pkBytes := serializePK pk
+    let pkHash := shake256 pkBytes 64
     let mu := shake256 (pkHash ++ msg) 64
     let w1Encoded := encodeW1 w1
     let cTildeRecomputed := shake256 (mu ++ w1Encoded) 32

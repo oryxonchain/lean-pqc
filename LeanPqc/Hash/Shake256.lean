@@ -16,9 +16,8 @@ import LeanPqc.Hash.Keccak256
 namespace LeanPqc.Hash
 
 /-- Absorb with SHAKE-256 padding (domain separator 0x1F instead of 0x01). -/
-partial def absorbAllShake (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
-  let remaining := msg.size - offset
-  if remaining >= 136 then
+def absorbAllShake (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
+  if h : offset + 136 ≤ msg.size then
     let block := msg.extract offset (offset + 136)
     let st' := keccakF (absorbBlock st block)
     absorbAllShake st' msg (offset + 136)
@@ -32,10 +31,12 @@ partial def absorbAllShake (st : Array UInt64) (msg : Array UInt8) (offset : Nat
       let mid := Array.replicate (padLen - 2) (0 : UInt8)
       lastBlock.push 0x1F |>.append mid |>.push 0x80
     keccakF (absorbBlock st padded)
+termination_by msg.size - offset
+decreasing_by omega
 
 /-- Squeeze N bytes from the sponge state.
     For output longer than rate (136 bytes), applies keccak-f between squeezes. -/
-partial def squeezeN (st : Array UInt64) (remaining : Nat) (acc : Array UInt8) : Array UInt8 :=
+def squeezeN (st : Array UInt64) (remaining : Nat) (acc : Array UInt8) : Array UInt8 :=
   if remaining == 0 then acc
   else
     -- Extract up to 136 bytes from current state
@@ -49,6 +50,8 @@ partial def squeezeN (st : Array UInt64) (remaining : Nat) (acc : Array UInt8) :
     let acc' := acc.append bytes
     if remaining ≤ 136 then acc'
     else squeezeN (keccakF st) (remaining - 136) acc'
+termination_by remaining
+decreasing_by omega
 
 /-- SHAKE-256 XOF: absorb input, squeeze outputLen bytes. -/
 def shake256 (msg : Array UInt8) (outputLen : Nat) : Array UInt8 :=

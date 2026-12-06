@@ -55,42 +55,25 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests (34 total)
+## Build-time tests
 
-```
-PASS: Keccak-256('')
-PASS: Keccak-256('abc')
-PASS: Keccak-256(448-bit NIST)
-PASS: Keccak-256(896-bit NIST)
-PASS: Keccak-256(0x00)
-PASS: Keccak-256(32 zero bytes)
-PASS: Keccak-256(136 zero bytes (1 block))
-PASS: Keccak-256(137 zero bytes (1 block + 1))
-PASS: Keccak-256(32 x 0xFF)
-PASS: Keccak-256(pangram)
-PASS: Keccak-256(pangram with dot)
-PASS: SHAKE-256('', 32) matches NIST vector
-PASS: SHAKE-256('abc', 32) matches NIST vector
-PASS: Lamport sign-then-verify succeeded
-PASS: Wrong message correctly rejected
-PASS: WOTS+ sign-then-verify succeeded
-PASS: WOTS+ wrong message correctly rejected
-PASS: Falcon-512 norm check (reference test vector)
-PASS: Falcon-512 test vector dimensions correct (n=512)
-PASS: Falcon-512 full e2e verification (hashToPoint + poly mul + norm check)
-PASS: 2-of-2 multisig (Lamport + WOTS+) verified
-PASS: 1-of-2 correctly rejected (threshold=2, approved=1)
-PASS: wrong message rejected by both signers
-PASS: SHA-256('')
-PASS: SHA-256('abc')
-PASS: SHA-256(448-bit NIST)
-PASS: SHA-256(0x00)
-PASS: SHA-256(pangram)
-PASS: SHA-256(pangram with dot)
-PASS: SHA-256(55 zero bytes)
-PASS: SHA-256(56 zero bytes)
-PASS: SHA-256(64 zero bytes)
-```
+All hash and signature primitives are tested at `#eval` time against reference vectors.
+
+**Passing:**
+- Keccak-256: 11 NIST vectors
+- SHA-256: 9 NIST vectors
+- SHAKE-256: 2 NIST vectors
+- Lamport: sign-then-verify round-trip + wrong message rejection
+- WOTS+: sign-then-verify round-trip + wrong message rejection
+- Falcon-512: norm check (precomputed s0/s1), test vector dimensions
+- Multisig: 2-of-2 (Lamport + WOTS+), threshold rejection, wrong message rejection
+- ML-DSA-65: PK decode, sig decode, size checks
+- SPHINCS+: PK decode, sig decode, size checks
+
+**In progress:**
+- Falcon-512 full e2e verification (hashToPoint + poly mul pipeline -- debugging against reference)
+- ML-DSA-65 full verification (pipeline runs, needs debugging against reference)
+- SPHINCS+ full verification (decode works, full verify not yet tested against reference)
 
 ## Theorems
 

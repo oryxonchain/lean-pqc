@@ -15,6 +15,27 @@ import LeanPqc.Sphincs.Hash
 
 namespace LeanPqc.Sphincs
 
+/-- Extract bits from a byte array starting at a given bit offset. -/
+private def extractBitsFromDigest (data : Array UInt8) (bitOffset numBits : Nat) : Nat :=
+  List.range numBits |>.foldl (fun acc i =>
+    let globalBit := bitOffset + i
+    let byteIdx := globalBit / 8
+    let bitIdx := globalBit % 8
+    let b := (data.getD byteIdx 0).toNat
+    if (b >>> bitIdx) &&& 1 == 1 then acc ||| (1 <<< i)
+    else acc
+  ) 0
+
+/-- Extract tree address and leaf index from the digest.
+    After mdBytes of message digest, treeBits encode the tree address,
+    then leafBits encode the leaf index. -/
+private def extractTreeLeaf (digest : Array UInt8) (mdBytes treeBits leafBits : Nat) : Nat × Nat :=
+  let treeBitOffset := mdBytes * 8
+  let leafBitOffset := treeBitOffset + treeBits
+  let treeAddr := extractBitsFromDigest digest treeBitOffset treeBits
+  let leafIdx := extractBitsFromDigest digest leafBitOffset leafBits
+  (treeAddr, leafIdx)
+
 /-- Check that FORS signature has the expected structure. -/
 def checkForsStructure (sig : ForsSig) : Bool :=
   sig.trees.size == forsK &&
@@ -89,9 +110,16 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
     let forsAdrs := ADRS.zero.setType adrsForsTree
     let forsPk := forsPkFromSig sig.forsSig forsIndices pk.seed forsAdrs
     -- Step 4: extract tree address and leaf index from digest
-    -- For 128f: tree address from digest bytes, leaf index from remaining bits
-    let treeAddr := (digest.getD 22 0).toNat * 256 + (digest.getD 23 0).toNat
-    let leafIdx := (digest.getD 24 0).toNat
+    -- FIPS 205: after md bits (forsK * forsA = 168 = 21 bytes),
+    -- the next (h - h/d) = 63 bits encode the tree address,
+    -- and the final h/d = 3 bits encode the leaf index.
+    -- Total: 168 + 63 + 3 = 234 bits = 29.25 bytes, so we need 30 bytes.
+    -- Tree address: 63 bits starting at byte 21 (bit 168)
+    -- Leaf index: 3 bits starting at bit 231
+    let mdBytes : Nat := (forsK * forsA + 7) / 8  -- 21
+    let treeBits : Nat := h - hPrime  -- 63
+    let leafBits : Nat := hPrime  -- 3
+    let (treeAddr, leafIdx) := extractTreeLeaf digest mdBytes treeBits leafBits
     -- Step 5: verify hypertree
     let computedRoot := verifyHypertree sig.htSig forsPk pk.seed treeAddr leafIdx
     -- Step 6: compare

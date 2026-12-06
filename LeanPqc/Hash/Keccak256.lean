@@ -76,9 +76,8 @@ def absorbBlock (st : Array UInt64) (block : Array UInt8) : Array UInt64 :=
   List.range block.size |>.foldl (fun s i => absorbByte s i (block.getD i 0)) st
 
 /-- Keccak sponge: absorb with rate = 136 bytes (Keccak-256). -/
-partial def absorbAll (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
-  let remaining := msg.size - offset
-  if remaining >= 136 then
+def absorbAll (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
+  if h : offset + 136 ≤ msg.size then
     let block := msg.extract offset (offset + 136)
     let st' := keccakF (absorbBlock st block)
     absorbAll st' msg (offset + 136)
@@ -91,6 +90,8 @@ partial def absorbAll (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : A
       let mid := Array.replicate (padLen - 2) (0 : UInt8)
       lastBlock.push 0x01 |>.append mid |>.push 0x80
     keccakF (absorbBlock st padded)
+termination_by msg.size - offset
+decreasing_by omega
 
 /-- Extract 32 bytes from the state (squeeze). -/
 def squeeze256 (st : Array UInt64) : Array UInt8 :=

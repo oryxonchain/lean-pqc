@@ -35,7 +35,16 @@ jobs:
       - name: Build lean-pqc
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
-          lake build LeanPqc PqcExamples
+          lake build LeanPqc PqcExamples 2>&1 | tee build.log
+
+      - name: Check for test failures
+        run: |
+          if grep -i "^info:.*FAIL:" build.log; then
+            echo "ERROR: #eval tests reported failures (see above)"
+            exit 1
+          else
+            echo "PASS: no #eval test failures detected"
+          fi
 
       - name: Verify zero sorry
         run: |
@@ -44,4 +53,13 @@ jobs:
             exit 1
           else
             echo "PASS: zero sorry in source code"
+          fi
+
+      - name: Verify zero partial def
+        run: |
+          if grep -rn "^partial def\|^  partial def" LeanPqc/ --include="*.lean"; then
+            echo "FAIL: found partial def in library (no termination proof)"
+            exit 1
+          else
+            echo "PASS: zero partial def in library"
           fi

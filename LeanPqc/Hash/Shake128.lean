@@ -18,12 +18,15 @@ namespace LeanPqc.Hash
 
 private def shake128Rate : Nat := 168
 
+/-- Absorb up to rateBytes into the state. -/
+private def absorbBlockN (st : Array UInt64) (block : Array UInt8) (rateBytes : Nat) : Array UInt64 :=
+  let n := min block.size rateBytes
+  List.range n |>.foldl (fun s i => absorbByte s i (block.getD i 0)) st
+
 /-- Absorb with SHAKE-128 padding. Rate = 168 bytes. -/
-partial def absorbAllShake128 (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
-  let remaining := msg.size - offset
-  if remaining >= shake128Rate then
+def absorbAllShake128 (st : Array UInt64) (msg : Array UInt8) (offset : Nat) : Array UInt64 :=
+  if h : offset + shake128Rate ≤ msg.size then
     let block := msg.extract offset (offset + shake128Rate)
-    -- Absorb block into first 168 bytes of state
     let st' := keccakF (absorbBlockN st block shake128Rate)
     absorbAllShake128 st' msg (offset + shake128Rate)
   else
@@ -35,14 +38,11 @@ partial def absorbAllShake128 (st : Array UInt64) (msg : Array UInt8) (offset : 
       let mid := Array.replicate (padLen - 2) (0 : UInt8)
       lastBlock.push 0x1F |>.append mid |>.push 0x80
     keccakF (absorbBlockN st padded shake128Rate)
-where
-  /-- Absorb up to rateBytes into the state. -/
-  absorbBlockN (st : Array UInt64) (block : Array UInt8) (rateBytes : Nat) : Array UInt64 :=
-    let n := min block.size rateBytes
-    List.range n |>.foldl (fun s i => absorbByte s i (block.getD i 0)) st
+termination_by msg.size - offset
+decreasing_by simp [shake128Rate] at *; omega
 
 /-- Squeeze N bytes from SHAKE-128 sponge. Rate = 168 bytes per squeeze. -/
-partial def squeezeN128 (st : Array UInt64) (remaining : Nat) (acc : Array UInt8) : Array UInt8 :=
+def squeezeN128 (st : Array UInt64) (remaining : Nat) (acc : Array UInt8) : Array UInt8 :=
   if remaining == 0 then acc
   else
     let available := min remaining shake128Rate
@@ -55,6 +55,8 @@ partial def squeezeN128 (st : Array UInt64) (remaining : Nat) (acc : Array UInt8
     let acc' := acc.append bytes
     if remaining ≤ shake128Rate then acc'
     else squeezeN128 (keccakF st) (remaining - shake128Rate) acc'
+termination_by remaining
+decreasing_by simp [shake128Rate] at *; omega
 
 /-- SHAKE-128 XOF: absorb input, squeeze outputLen bytes. -/
 def shake128 (msg : Array UInt8) (outputLen : Nat) : Array UInt8 :=
