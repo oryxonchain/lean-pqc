@@ -20,32 +20,34 @@ namespace LeanPqc.Falcon
 open LeanPqc.Hash
 
 /-- Hash (salt || message) to a polynomial in Z_q[x]/(x^n+1) via SHAKE-256
-    with rejection sampling, per Falcon specification section 3.8.2.
+    with rejection sampling, per Falcon reference implementation.
 
-    Draws 2 bytes at a time from SHAKE-256 output, interprets as little-endian
-    uint16, rejects values >= q (12289). Continues until n = 512 coefficients
-    are sampled.
+    Draws 2 bytes at a time from SHAKE-256 output, interprets as big-endian
+    uint16. Accepts values < 5*q = 61445 and reduces mod q. This matches
+    the reference (tprest/falcon.py hash_to_point) which uses a rejection
+    bound of 5*q to minimize bias while keeping rejection rate ~6%.
 
-    We generate enough SHAKE-256 output upfront. Expected draws per coefficient
-    ~ 65536/12289 ~ 5.33, so 512 coeffs need ~2730 bytes on average.
-    4096 bytes provides comfortable headroom for worst-case rejection rates. -/
+    XOF output: we generate 2*n*5 = 5120 bytes upfront, providing comfortable
+    headroom for worst-case rejection rates (~6% per sample). -/
 def hashToPoint (salt : Array UInt8) (msg : Array UInt8) : Poly :=
-  let xofOutput := shake256 (salt ++ msg) 4096
+  let xofOutput := shake256 (salt ++ msg) 5120
   let coeffs := sampleCoeffs xofOutput 0 #[]
   { coeffs := coeffs }
 where
-  /-- Sample n coefficients via rejection: read 2 bytes LE, reject if >= q. -/
+  /-- Sample n coefficients via rejection: read 2 bytes BE, reject if >= 5*q. -/
   sampleCoeffs (xof : Array UInt8) (pos : Nat) (acc : Array UInt16) : Array UInt16 :=
     if acc.size >= n then
       acc.extract 0 n
     else if pos + 1 >= xof.size then
       acc ++ Array.replicate (n - acc.size) 0
     else
-      let lo := (xof.getD pos 0).toUInt16
-      let hi := (xof.getD (pos + 1) 0).toUInt16
-      let val := lo ||| (hi <<< 8)
-      if val.toNat < q then
-        sampleCoeffs xof (pos + 2) (acc.push val)
+      -- Falcon reference: big-endian uint16, t = (byte[0] << 8) | byte[1]
+      let hi := (xof.getD pos 0).toUInt16
+      let lo := (xof.getD (pos + 1) 0).toUInt16
+      let t := lo ||| (hi <<< 8)
+      -- Accept if t < 5*q = 61445, then reduce mod q
+      if t.toNat < 5 * q then
+        sampleCoeffs xof (pos + 2) (acc.push (natModQ t.toNat))
       else
         sampleCoeffs xof (pos + 2) acc
   termination_by xof.size - pos + (n - acc.size)

@@ -52,6 +52,33 @@ private def tv_norm_sq : Nat := 28746991
   else
     IO.println "FAIL: Falcon-512 test vector dimensions wrong"
 
+-- Debug: compare our hashToPoint output against the reference tv_hashed.
+-- This isolates whether the bug is in hashToPoint or in Poly.mul.
+#eval do
+  let c := hashToPoint tv_salt tv_msg
+  let first8_ours := (List.range 8).map fun i => (c.coeffs.getD i 0).toNat
+  let first8_ref := (List.range 8).map fun i => (tv_hashed.coeffs.getD i 0).toNat
+  let match_ := first8_ours == first8_ref
+  IO.println s!"hashToPoint first 8 (ours): {first8_ours}"
+  IO.println s!"hashToPoint first 8 (ref):  {first8_ref}"
+  if match_ then
+    IO.println "MATCH: hashToPoint produces same output as reference"
+  else
+    IO.println "MISMATCH: hashToPoint diverges from reference — bug is here"
+  -- Check full polynomial match
+  let allMatch := List.range n |>.all fun i =>
+    (c.coeffs.getD i 0).toNat == (tv_hashed.coeffs.getD i 0).toNat
+  if allMatch then
+    IO.println "PASS: hashToPoint fully matches reference (all 512 coefficients)"
+  else
+    -- Find first divergence
+    let firstDiff := List.range n |>.find? fun i =>
+      (c.coeffs.getD i 0).toNat != (tv_hashed.coeffs.getD i 0).toNat
+    match firstDiff with
+    | some idx =>
+      IO.println s!"DIVERGE at index {idx}: ours={(c.coeffs.getD idx 0).toNat} ref={(tv_hashed.coeffs.getD idx 0).toNat}"
+    | none => pure ()
+
 -- Full end-to-end verification: construct PublicKey + Signature,
 -- call Falcon.verify which runs hashToPoint + schoolbook poly mul + norm check.
 -- This is O(n^2) for n=512 so it takes a while at #eval time.
@@ -64,9 +91,6 @@ private def tv_norm_sq : Nat := 28746991
   if result then
     IO.println "PASS: Falcon-512 full e2e verification (hashToPoint + poly mul + norm check)"
   else
-    -- Even if verify returns false due to hashToPoint differences between
-    -- our SHAKE-256 and the reference, the precomputed norm check above
-    -- already proves the core math works. This test checks the full pipeline.
     IO.println "FAIL: Falcon-512 full e2e verification"
 
 end PqcExamples.FalconTestVector
