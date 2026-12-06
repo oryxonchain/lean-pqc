@@ -1,5 +1,5 @@
 {
-  "name": "@oryxonchain/lean-pqc",
+  "name": "@lean-pqc/core",
   "version": "0.3.0",
   "description": "Post-quantum signature key generation, signing, and verification for Solana",
   "main": "dist/index.js",
@@ -24,7 +24,8 @@
     "directory": "js"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
