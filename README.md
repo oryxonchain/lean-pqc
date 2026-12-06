@@ -110,7 +110,7 @@ import {
 
 Cross-verification tests compare JS outputs against hardcoded values from Lean `#eval`. If the JS ever diverges from the Lean implementation, the tests fail at the exact point of divergence.
 
-49 tests, 0 failures.
+52 tests, 0 failures.
 
 ## Build-time tests
 
