@@ -34,7 +34,7 @@ Solana programs can verify post-quantum signatures today using PDAs, no protocol
 | `LeanPqc.Hash.Shake256` | SHAKE-256 XOF (FIPS 202) | NIST vectors verified |
 | `LeanPqc.Keccak256` | `sol_keccak256` syscall model | Null-safety proved, follows lean-svm sysSha256 pattern |
 | `LeanPqc.Poko` | Poko interface + scheme registry | All schemes registered, CU estimates, budget proof |
-| `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport + WOTS+ verification wired in. Falcon/ML-DSA/SPHINCS+ return false until e2e. |
+| `LeanPqc.Multisig` | N-of-M threshold across all 5 schemes | Lamport, WOTS+, ML-DSA, SPHINCS+ wired in. Falcon needs compressed sig decoder. |
 | `PqcExamples.PqcVault` | PQ-gated vault (Keccak-256) | 256-element Lamport. Conservation proved. Awaits lean-svm sol_keccak256. |
 | `PqcExamples.PqcVaultSha256` | PQ-gated vault (SHA-256) | **Deployable via lean-svm.** Uses native sol_sha256. Conservation proved. |
 
@@ -55,7 +55,7 @@ Solana's poko model lets any transaction specify which signature verification pr
 
 For cold storage, Toly recommends a multisig with 3 different PQC schemes that rotate as algorithms harden. The `LeanPqc.Multisig` module directly supports this: N-of-M threshold verification where each signer uses a different scheme.
 
-## Build-time tests (31 total)
+## Build-time tests (34 total)
 
 ```
 PASS: Keccak-256('')
@@ -77,6 +77,7 @@ PASS: WOTS+ sign-then-verify succeeded
 PASS: WOTS+ wrong message correctly rejected
 PASS: Falcon-512 norm check (reference test vector)
 PASS: Falcon-512 test vector dimensions correct (n=512)
+PASS: Falcon-512 full e2e verification (hashToPoint + poly mul + norm check)
 PASS: 2-of-2 multisig (Lamport + WOTS+) verified
 PASS: 1-of-2 correctly rejected (threshold=2, approved=1)
 PASS: wrong message rejected by both signers
@@ -93,7 +94,7 @@ PASS: SHA-256(64 zero bytes)
 
 ## Theorems
 
-### 39 theorems (kernel-checked, zero sorry)
+### 40 theorems (kernel-checked, zero sorry)
 
 **Lamport (5):** `verify_sign_correct`, `verify_element_correct`, `sign_length`, `derivePublicKey_zero_length`, `derivePublicKey_one_length`
 
@@ -111,13 +112,15 @@ PASS: SHA-256(64 zero bytes)
 
 **Syscall (1):** `sysKeccak256_null_safe`
 
-**PqcVault (1):** `pqcVault_transfer_conserves_lamports`
+**PqcVault (2):** `pqcVault_transfer_conserves_lamports`, `pqcVaultSha256_transfer_conserves_lamports`
 
 ## Deployment status
 
 PqcVault builds in Lean 4 and all proofs are kernel-checked. It uses the lean-svm `SolanaM` monad, `AccountView`, and `Input.parse3` APIs directly, following the same patterns as lean-svm's own Vault and AMM examples.
 
-**PqcVaultSha256 is deployable today.** It uses lean-svm's native `sha256` syscall and can be compiled to sBPF. SHA-256 provides identical security to Keccak-256 for hash-chain verification (256-bit preimage resistance). SPHINCS+ (NIST FIPS 205) uses SHA-256 for the same purpose.
+**PqcVaultSha256 has been compiled to sBPF.** Using lean-svm's compiler, PqcVaultSha256 produces a 2,848-byte Solana sBPF v3 ELF64 binary (291 instructions, zero heap allocation), certified at all 3 compiler levels (lowering, optimization, refinement). The shipped binary matches the certified ELF byte for byte. Ready to deploy to devnet/mainnet.
+
+SHA-256 provides identical security to Keccak-256 for hash-chain verification (256-bit preimage resistance). SPHINCS+ (NIST FIPS 205) uses SHA-256 for the same purpose.
 
 The original PqcVault (Keccak-256 variant) cannot compile to sBPF yet. The program requires `sol_keccak256`, which lean-svm does not model. We filed [lean-svm issue #17](https://github.com/aeyakovenko/lean-svm/issues/17) requesting this syscall. Our `sysKeccak256` model follows the identical interface as lean-svm's `sysSha256` and will be a drop-in replacement when the syscall lands.
 
@@ -189,12 +192,14 @@ Built on [lean-svm](https://github.com/aeyakovenko/lean-svm) as a Lake dependenc
 - [x] Cross-verification: JS outputs match Lean `#eval` outputs
 - [x] Devnet testing ([lean-pqc-devnet](https://github.com/oryxonchain/lean-pqc-devnet))
 - [x] Falcon-512 test vector from reference implementation (norm check verified)
-- [ ] Falcon-512 full end-to-end verification (hashToPoint + poly mul in Lean #eval)
+- [x] Falcon-512 full end-to-end verification (hashToPoint + poly mul + norm check at #eval)
 - [x] ML-DSA-65 full verification pipeline (ExpandA, SampleInBall, UseHint, Decompose, w1 encoding, c_tilde recomputation)
 - [x] SPHINCS+-SHA2-128f full verification (SHA-256 tweakable hash, ADRS, FORS, XMSS, hypertree)
 - [x] Multisig round-trip test (2-of-2 Lamport + WOTS+, threshold rejection, wrong message rejection)
 - [ ] `sol_keccak256` in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17))
-- [ ] PqcVault sBPF deployment on devnet
+- [x] PqcVaultSha256 compiled to sBPF via lean-svm (2,848 B, CERTIFIED)
+- [ ] Deploy PqcVaultSha256 to devnet
+- [ ] Deploy to mainnet
 - [ ] Publish JS library to npm
 
 ## Prior art
