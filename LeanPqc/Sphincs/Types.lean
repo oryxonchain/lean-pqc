@@ -49,10 +49,10 @@ def d : Nat := 22
 def hPrime : Nat := h / d  -- = 3
 
 /-- FORS: number of trees. -/
-def forsK : Nat := 14
+def forsK : Nat := 33
 
 /-- FORS: tree height (leaves per tree = 2^a). -/
-def forsA : Nat := 12
+def forsA : Nat := 6
 
 /-- Winternitz parameter for internal WOTS+. -/
 def w : Nat := 16

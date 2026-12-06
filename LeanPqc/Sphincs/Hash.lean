@@ -107,9 +107,9 @@ def wotsChain (x : Array UInt8) (start steps : Nat) (pkSeed : Array UInt8) (adrs
 
 /-- Number of WOTS+ chains: len = len1 + len2.
     For n=16, w=16: len1 = 2*n/log2(w) = 8, len2 = 3. Total = 11. -/
-def wotsLen1 : Nat := 2 * n / 4  -- 8
-def wotsLen2 : Nat := 3
-def wotsLen : Nat := wotsLen1 + wotsLen2  -- 11
+def wotsLen1 : Nat := 32  -- ceil(8*n / log2(w)) = ceil(128/4) = 32
+def wotsLen2 : Nat := 3   -- floor(log2(wotsLen1*(w-1)) / log2(w)) + 1 = 3
+def wotsLen : Nat := wotsLen1 + wotsLen2  -- 35
 
 /-- Compute WOTS+ public key from signature.
     For each chain i, complete the chain from sig[i] at position msg[i] to position w-1. -/

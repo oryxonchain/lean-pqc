@@ -110,13 +110,11 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
     let forsAdrs := ADRS.zero.setType adrsForsTree
     let forsPk := forsPkFromSig sig.forsSig forsIndices pk.seed forsAdrs
     -- Step 4: extract tree address and leaf index from digest
-    -- FIPS 205: after md bits (forsK * forsA = 168 = 21 bytes),
-    -- the next (h - h/d) = 63 bits encode the tree address,
-    -- and the final h/d = 3 bits encode the leaf index.
-    -- Total: 168 + 63 + 3 = 234 bits = 29.25 bytes, so we need 30 bytes.
-    -- Tree address: 63 bits starting at byte 21 (bit 168)
-    -- Leaf index: 3 bits starting at bit 231
-    let mdBytes : Nat := (forsK * forsA + 7) / 8  -- 21
+    -- FIPS 205: after md bits (forsK * forsA = 198 bits = 25 bytes),
+    -- the next (h - h') = 63 bits encode the tree address,
+    -- and the final h' = 3 bits encode the leaf index.
+    -- Total: 198 + 63 + 3 = 264 bits = 33 bytes.
+    let mdBytes : Nat := (forsK * forsA + 7) / 8  -- 25
     let treeBits : Nat := h - hPrime  -- 63
     let leafBits : Nat := hPrime  -- 3
     let (treeAddr, leafIdx) := extractTreeLeaf digest mdBytes treeBits leafBits

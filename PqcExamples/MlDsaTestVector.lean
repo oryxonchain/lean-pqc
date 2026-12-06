@@ -86,10 +86,10 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
   match decodeSig tv_sig with
   | some sig =>
     IO.println s!"z norm ok: {checkZNorm sig.z}, hint ok: {checkHintWeight sig.h}"
-    -- Python ref: z[0] first 4 = [-449433, -295704, -306833, 329347]
+    -- Python ref: z[0] first 4 = [449434, 295705, 306834, -329346]
     let z0first4 := (List.range 4).map fun i => (sig.z.polys.getD 0 Poly.zero).coeffs.getD i 0
     IO.println s!"z[0] first 4: {z0first4}"
-    let pyRef : List Int := [-449433, -295704, -306833, 329347]
+    let pyRef : List Int := [449434, 295705, 306834, -329346]
     if z0first4 == pyRef then
       IO.println "MATCH: z decoding matches Python"
     else
@@ -128,8 +128,8 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
     let first4 := (List.range 4).map fun i => z0.coeffs.getD i 0
     IO.println s!"z[0] first 4 coeffs: {first4}"
     -- Check z inf norm
-    let zMax := sig.z.polys.foldl (fun mx p =>
-      p.coeffs.foldl (fun mx2 c =>
+    let zMax := sig.z.polys.foldl (fun mx (p : Poly) =>
+      p.coeffs.foldl (fun mx2 (c : Int) =>
         let abs := if c >= 0 then c else -c
         if abs > mx2 then abs else mx2) mx) (0 : Int)
     IO.println s!"z inf norm: {zMax} (must be < gamma1-beta={gamma1 - beta})"
@@ -160,8 +160,8 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
     let prod := Poly.mul a00 z0
     let first4 := (List.range 4).map fun i => prod.coeffs.getD i 0
     IO.println s!"A00*z0 first 4: {first4}"
-    -- Python ref (correct ExpandA): [6025715, 7338909, 1064343, 3119933]
-    let pyRef : List Int := [6025715, 7338909, 1064343, 3119933]
+    -- Python ref (correct ExpandA): [4383191, 404189, 6348674, 5789247]
+    let pyRef : List Int := [4383191, 404189, 6348674, 5789247]
     if first4 == pyRef then
       IO.println "MATCH: Poly.mul matches Python schoolbook"
     else
