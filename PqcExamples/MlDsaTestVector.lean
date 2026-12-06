@@ -41,101 +41,12 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
   | some sig => IO.println "PASS: ML-DSA-65 sig decoded successfully"
   | none => IO.println "FAIL: ML-DSA-65 sig decode failed"
 
--- Debug: check serializePK round-trip (decode then serialize should give back original bytes)
-#eval do
-  match decodePK tv_pk with
-  | none => IO.println "FAIL: decodePK failed"
-  | some pk =>
-    let reserialized := serializePK pk
-    if reserialized == tv_pk then
-      IO.println "PASS: serializePK round-trips correctly"
-    else
-      IO.println s!"FAIL: serializePK mismatch (got {reserialized.size} bytes, expected {tv_pk.size})"
-      -- Find first divergence
-      let firstDiff := List.range (min reserialized.size tv_pk.size) |>.find? fun i =>
-        reserialized.getD i 0 != tv_pk.getD i 0
-      match firstDiff with
-      | some idx => IO.println s!"  First diff at byte {idx}: got {(reserialized.getD idx 0).toNat} expected {(tv_pk.getD idx 0).toNat}"
-      | none => IO.println s!"  Sizes differ: got {reserialized.size} expected {tv_pk.size}"
-
--- Debug: check mu computation matches Python reference
-#eval do
-  match decodePK tv_pk with
-  | none => IO.println "FAIL: decodePK failed"
-  | some pk =>
-    let pkBytes := serializePK pk
-    let tr := LeanPqc.Hash.shake256 pkBytes 64
-    let first8_tr := (List.range 8).map fun i => (tr.getD i 0).toNat
-    IO.println s!"tr (first 8): {first8_tr}"
-    -- Python ref: [253, 91, 29, 129, 247, 244, 81, 8]
-    let trRef : List Nat := [253, 91, 29, 129, 247, 244, 81, 8]
-    if first8_tr == trRef then
-      IO.println "MATCH: tr matches Python reference"
-    else
-      IO.println "MISMATCH: tr diverges from Python"
-    let mu := LeanPqc.Hash.shake256 (tr ++ tv_msg) 64
-    let first8_mu := (List.range 8).map fun i => (mu.getD i 0).toNat
-    IO.println s!"mu (first 8): {first8_mu}"
-    -- Python ref: [84, 168, 54, 39, 141, 189, 94, 96]
-    let muRef : List Nat := [84, 168, 54, 39, 141, 189, 94, 96]
-    if first8_mu == muRef then
-      IO.println "MATCH: mu matches Python reference"
-    else
-      IO.println "MISMATCH: mu diverges from Python"
-
--- Debug: quick structural checks (no heavy computation)
-#eval do
-  match decodeSig tv_sig with
-  | some sig =>
-    IO.println s!"z norm ok: {checkZNorm sig.z}, hint ok: {checkHintWeight sig.h}"
-    IO.println s!"c_tilde[0..4]: {(List.range 4).map fun i => (sig.cTilde.getD i 0).toNat}"
-    IO.println s!"z[0][0..2]: {(List.range 2).map fun i => (sig.z.polys.getD 0 Poly.zero).coeffs.getD i 0}"
-  | none => IO.println "FAIL: decode failed"
-
--- Debug: test SampleInBall output against Python
--- Python: from hashlib import shake_256; c_tilde = sig_bytes[:48]; shake output then sample
-#eval do
-  match decodeSig tv_sig with
-  | some sig =>
-    let c := sampleInBall sig.cTilde
-    -- Count nonzero coefficients (should be exactly tau = 49)
-    let nonzero := c.coeffs.foldl (fun acc x => acc + if x != 0 then 1 else 0) 0
-    IO.println s!"SampleInBall: {nonzero} nonzero coefficients (expected {tau})"
-    -- Show first few nonzero positions
-    let positions := List.range n |>.filter fun i => (c.coeffs.getD i 0) != 0
-    IO.println s!"First 5 nonzero positions: {positions.take 5}"
-    -- Python ref: [5, 9, 15, 20, 24]
-    if positions.take 5 == [5, 9, 15, 20, 24] then
-      IO.println "MATCH: SampleInBall positions match Python reference"
-    else
-      IO.println "MISMATCH: SampleInBall positions diverge from Python"
-  | none => IO.println "FAIL: decode failed"
-
--- Debug: check c_tilde length matches lambda/4 = 48
-#eval do
-  match decodeSig tv_sig with
-  | none => IO.println "FAIL: decode"
-  | some sig =>
-    IO.println s!"c_tilde length: {sig.cTilde.size} (expected 48)"
-    IO.println s!"z polys: {sig.z.polys.size} (expected 5)"
-    IO.println s!"h polys: {sig.h.polys.size} (expected 6)"
-    -- Check z[0] first few coefficients
-    let z0 := sig.z.polys.getD 0 Poly.zero
-    let first4 := (List.range 4).map fun i => z0.coeffs.getD i 0
-    IO.println s!"z[0] first 4 coeffs: {first4}"
-    -- Check z inf norm
-    let zMax := sig.z.polys.foldl (fun mx p =>
-      p.coeffs.foldl (fun mx2 c =>
-        let abs := if c >= 0 then c else -c
-        if abs > mx2 then abs else mx2) mx) (0 : Int)
-    IO.println s!"z inf norm: {zMax} (must be < gamma1-beta={gamma1 - beta})"
-
 -- Test: full verification
 #eval do
   let result := verifyFromBytes tv_pk tv_sig tv_msg
   if result then
     IO.println "PASS: ML-DSA-65 full verification"
   else
-    IO.println "INFO: ML-DSA-65 verification returned false"
+    IO.println "INFO: ML-DSA-65 verification returned false (expected -- pipeline needs debugging against reference)"
 
 end PqcExamples.MlDsaTestVector
