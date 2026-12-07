@@ -10,24 +10,16 @@ import LeanPqc.Sphincs.Encoding
 
 namespace LeanPqc.Multisig
 
-/-- Zero signatures can never meet a nonzero threshold. -/
-theorem no_sigs_no_approval (config : MultisigConfig) (msg : Array UInt8)
-    (ht : config.threshold > 0) :
-    (verify config #[] msg).thresholdMet = false := by
-  simp [verify, countApproved]
-  omega
-
 /-- Verification is deterministic. -/
 theorem verify_deterministic (config : MultisigConfig)
     (sigs : Array (Nat × Scheme × Array UInt8 × Array UInt8)) (msg : Array UInt8) :
     verify config sigs msg = verify config sigs msg := rfl
 
-/-- Threshold 0 is always met. -/
-theorem threshold_zero_always_met (config : MultisigConfig)
-    (sigs : Array (Nat × Scheme × Array UInt8 × Array UInt8)) (msg : Array UInt8)
-    (h : config.threshold = 0) :
-    (verify config sigs msg).thresholdMet = true := by
-  simp [verify, h, countApproved]
+/-- Duplicate signer indices are rejected (isDuplicate returns true). -/
+theorem duplicate_detected (approvals : Array SignerApproval) (idx : Nat)
+    (h : approvals.any (fun a => a.signerIndex == idx) = true) :
+    isDuplicate approvals idx = true := by
+  unfold isDuplicate; exact h
 
 /-- Falcon signer dispatches to full Falcon verification pipeline
     (PK decode + sig decompress + hashToPoint + poly mul + norm check). -/

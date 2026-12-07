@@ -76,21 +76,32 @@ def verifySigner (scheme : Scheme) (pkData sigData msg : Array UInt8) : Bool :=
 def countApproved (approvals : Array SignerApproval) : Nat :=
   approvals.foldl (fun acc a => if a.approved then acc + 1 else acc) 0
 
+/-- Check if a signer index has already been seen in the approvals list.
+    Prevents the same signer from being counted twice. -/
+def isDuplicate (approvals : Array SignerApproval) (idx : Nat) : Bool :=
+  approvals.any fun a => a.signerIndex == idx
+
 /-- Full multisig verification.
     Each signature entry: (signer index, scheme, pk bytes, sig bytes).
-    Checks scheme matches config, verifies signature, counts approvals. -/
+    Checks scheme matches config, verifies signature, counts approvals.
+    Rejects duplicate signer indices and out-of-range indices. -/
 def verify (config : MultisigConfig) (signatures : Array (Nat × Scheme × Array UInt8 × Array UInt8))
     (msg : Array UInt8) : MultisigResult :=
-  let approvals := signatures.map fun (idx, scheme, pkData, sigData) =>
-    let signer := config.signers.getD idx { scheme := .lamport, pkHash := #[] }
-    let schemeMatch := signer.scheme == scheme
-    -- Verify pk matches stored hash
-    let pkHashMatch := keccak256 pkData == signer.pkHash
-    -- Verify the actual signature
-    let sigValid := verifySigner scheme pkData sigData msg
-    { signerIndex := idx
-      scheme := scheme
-      approved := schemeMatch && pkHashMatch && sigValid }
+  let approvals := signatures.foldl (fun (acc : Array SignerApproval) (idx, scheme, pkData, sigData) =>
+    -- Reject out-of-range signer index
+    if idx >= config.signers.size then
+      acc.push { signerIndex := idx, scheme := scheme, approved := false }
+    -- Reject duplicate signer index
+    else if isDuplicate acc idx then
+      acc.push { signerIndex := idx, scheme := scheme, approved := false }
+    else
+      let signer := config.signers.getD idx { scheme := .lamport, pkHash := #[] }
+      let schemeMatch := signer.scheme == scheme
+      let pkHashMatch := keccak256 pkData == signer.pkHash
+      let sigValid := verifySigner scheme pkData sigData msg
+      let approved := schemeMatch && pkHashMatch && sigValid
+      acc.push { signerIndex := idx, scheme := scheme, approved := approved }
+  ) #[]
   let totalApproved := countApproved approvals
   { approvals := approvals
     totalApproved := totalApproved
