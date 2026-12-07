@@ -4,9 +4,13 @@ open LeanSVM
 open LeanPqc.Falcon.SvmVerify
 namespace PqcExamples.FalconRegistry
 def preparedPkSize : Nat := 1024
-def registryDataSize : Nat := 1064
-def pkOffset : UInt64 := 32
-def nonceOffset : UInt64 := 1056
+def magicRegistry : UInt32 := 0x46414C4E  -- "FALN" in ASCII LE
+def magicClosed : UInt32 := 0x44454144    -- "DEAD"
+def magicOffset : UInt64 := 0
+def authorityOffset : UInt64 := 4
+def pkOffset : UInt64 := 36
+def nonceOffset : UInt64 := 1060
+def registryDataSize : Nat := 1068  -- magic(4) + authority(32) + preparedPK(1024) + nonce(8)
 def registerIxDataSize : Nat := 1 + preparedPkSize
 @[inline] def transferLamports (fromAcc toAcc : AccountView) (amount : UInt64) : SolanaM Unit := do
   let fromBal ← AccountView.lamports fromAcc
@@ -27,13 +31,17 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
   SolanaM.require (ix.len >= registerIxDataSize.toUInt64) Err.invalidInstructionData
   let regData := AccountView.dataPtr registry
-  -- If authority is already set (nonzero), require the CURRENT authority to sign.
-  -- This prevents unauthorized takeover of an existing registry.
-  let hasAuthority ← loadU64 regData 0
-  if hasAuthority != 0 then do
-    let currentAuthOk ← pubkeyEq regData (AccountView.keyPtr authority)
+  -- Check magic: if already initialized, require current authority to sign for rekey
+  let magic ← loadU32 regData magicOffset
+  if magic == magicRegistry then do
+    let currentAuthOk ← pubkeyEq (regData + authorityOffset) (AccountView.keyPtr authority)
     SolanaM.require currentAuthOk Err.illegalOwner
-  memcpy regData (AccountView.keyPtr authority) 32
+  else
+    -- Fresh init or uninitialized: magic must be 0 (not DEAD/closed)
+    SolanaM.require (magic == 0) Err.invalidAccountData
+  -- Write magic, authority, PK, nonce
+  storeU32 regData magicOffset magicRegistry
+  memcpy (regData + authorityOffset) (AccountView.keyPtr authority) 32
   memcpy (regData + pkOffset) (ix.ptr + 1) preparedPkSize.toUInt64
   storeU64 regData nonceOffset 0
   log "lean-pqc: falcon pk registered"
@@ -60,7 +68,10 @@ def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
   let regLen ← AccountView.dataLen registry
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
   let regData := AccountView.dataPtr registry
-  let authOk ← pubkeyEq regData (AccountView.keyPtr authority)
+  -- Discriminator check
+  let magic ← loadU32 regData magicOffset
+  SolanaM.require (magic == magicRegistry) Err.invalidAccountData
+  let authOk ← pubkeyEq (regData + authorityOffset) (AccountView.keyPtr authority)
   SolanaM.require authOk Err.illegalOwner
   let vaultW ← AccountView.isWritable vault
   SolanaM.require vaultW Err.invalidAccountData
@@ -77,6 +88,7 @@ def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
   SolanaM.require (!regIsDest) Err.invalidArgument
   SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 1
+  SolanaM.require (amount > 0) Err.invalidArgument
   let saltPtr := ix.ptr + 9
   let s1Ntt := ix.ptr + 49
   -- Read nonce BEFORE increment
