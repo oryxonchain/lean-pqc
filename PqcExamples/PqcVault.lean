@@ -52,7 +52,7 @@ def verifyOneElement (ixPtr : Ptr) (sigOffset pkOffset : UInt64) : SolanaM Bool 
   storeU64 sliceDesc 8 32
   -- Allocate 32 bytes for hash result
   let hashBuf ← stackAlloc 32
-  -- Hash sig element with Keccak-256 (our sysKeccak256 model)
+  -- Hash sig element with Keccak-256 (lean-svm native syscall)
   let rc ← keccak256 sliceDesc 1 hashBuf
   SolanaM.require (rc == 0) Err.invalidArgument
   -- Compare hash against pk element

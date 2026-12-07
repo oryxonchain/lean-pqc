@@ -40,7 +40,7 @@ The registry stores Falcon-512 public keys on-chain in PDA accounts. Transaction
 
 Two Falcon signers in one v1 transaction with 2,700 bytes left for instructions.
 
-The registry program compiles to a 3,048-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation.
+The registry program compiles to an 11,824-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation.
 
 The registry runs full Falcon-512 verification on-chain: SHAKE-256 hashToPoint (via stack-based keccak-f1600) + NTT-domain pointwise polynomial multiplication + norm bound check. No placeholders. The public key is stored in NTT form (prepared offchain) so verification does 512 pointwise muls instead of schoolbook O(n^2).
 
@@ -66,7 +66,7 @@ WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on main
 |---|---|---|
 | PqcVaultSha256 | 3,520 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
 | FalconRegistry | 11,824 B | Certified. Full Falcon-512 verification. Mainnet (testing, not production): `C9b7EvCEDdbPUvB5yNvDR7Hb3ZWgW8sLHUb4gma1Nna6` |
-| PqcVault | - | Cannot compile. Needs sol_keccak256 in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17)). |
+| PqcVault | - | Keccak-256 gated vault. Uses lean-svm native sol_keccak256 ([PR #27](https://github.com/aeyakovenko/lean-svm/pull/27)). Ready to compile. |
 
 ## Theorems
 
