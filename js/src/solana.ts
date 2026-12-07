@@ -83,6 +83,10 @@ function getBit(hash: Uint8Array, i: number): boolean {
 
 /**
  * Build the instruction data for a PQ-verified withdrawal.
+ * The on-chain program computes msgHash from nonce || amount || dest_key,
+ * so the client just needs to sign with the same parameters.
+ *
+ * Layout: amount(8) + 256 * (sig_elem(32) + pk_elem(32)) = 16392 bytes
  *
  * @param key The Lamport private key (must not have been used before)
  * @param amount Transfer amount in lamports
@@ -98,10 +102,11 @@ export function buildWithdrawInstruction(
 ): Uint8Array {
   const hash = key.hashFn === "sha256" ? sha256 : keccak256;
 
-  // Build message hash: hash(nonce || amount || dest_key)
+  // Compute message hash: hash(nonce || amount || dest_key)
+  // Same computation the on-chain program does
   const msgBuf = new Uint8Array(8 + 8 + 32);
   const view = new DataView(msgBuf.buffer);
-  view.setBigUint64(0, nonce, true); // little-endian
+  view.setBigUint64(0, nonce, true);
   view.setBigUint64(8, amount, true);
   msgBuf.set(destPubkey, 16);
   const msgHash = hash(msgBuf);
@@ -119,20 +124,13 @@ export function buildWithdrawInstruction(
     }
   }
 
-  // Build instruction data:
-  // amount (8) + msgHash (32) + 256 * (sig_elem(32) + pk_elem(32))
-  const ixData = new Uint8Array(8 + 32 + 256 * 64);
+  // Build instruction data: amount(8) + 256 * (sig(32) + pk(32))
+  const ixData = new Uint8Array(8 + 256 * 64);
   const ixView = new DataView(ixData.buffer);
-
-  // Amount (u64, little-endian)
   ixView.setBigUint64(0, amount, true);
 
-  // Message hash
-  ixData.set(msgHash, 8);
-
-  // Signature elements interleaved with pk elements
   for (let i = 0; i < 256; i++) {
-    const offset = 40 + i * 64;
+    const offset = 8 + i * 64;
     ixData.set(sigElements[i], offset);
     ixData.set(pkElements[i], offset + 32);
   }

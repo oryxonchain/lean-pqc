@@ -37,8 +37,7 @@ describe("solana tx builders", () => {
     const dest = new Uint8Array(32);
     crypto.getRandomValues(dest);
     const ix = buildWithdrawInstruction(key, 1000000n, 0n, dest);
-    // 8 (amount) + 32 (msgHash) + 256 * 64 (sig+pk elements) = 16424
-    assert.strictEqual(ix.length, 8 + 32 + 256 * 64);
+    assert.strictEqual(ix.length, 8 + 256 * 64);
   });
 
   it("buildWithdrawInstruction encodes amount correctly", () => {
@@ -62,10 +61,9 @@ describe("solana tx builders", () => {
     const { createHash } = require("crypto");
     const sha256 = (d: Uint8Array) => new Uint8Array(createHash("sha256").update(d).digest());
 
-    const msgHash = ix.slice(8, 40);
     let allValid = true;
     for (let i = 0; i < 256; i++) {
-      const offset = 40 + i * 64;
+      const offset = 8 + i * 64;
       const sigElem = ix.slice(offset, offset + 32);
       const pkElem = ix.slice(offset + 32, offset + 64);
       const hashed = sha256(sigElem);
@@ -96,6 +94,6 @@ describe("solana tx builders", () => {
     assert.strictEqual(ix.keys[1].isWritable, true);
     assert.strictEqual(ix.keys[2].isSigner, false);
     assert.strictEqual(ix.keys[2].isWritable, true);
-    assert.strictEqual(ix.data.length, 8 + 32 + 256 * 64);
+    assert.strictEqual(ix.data.length, 8 + 256 * 64);
   });
 });
