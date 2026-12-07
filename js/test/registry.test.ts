@@ -1,11 +1,15 @@
 /**
- * FalconRegistry instruction builder tests (real Falcon verification).
+ * FalconRegistry instruction builder tests.
  *
  * Tests the register and verify instruction data layouts matching
  * the on-chain FalconRegistry program:
  *
  * Register: 0x00 + 1024 bytes (prepared PK in NTT form)
- * Verify:   0x01 + 8 (amount) + 40 (salt) + 8 (msgLen) + msg + 1024 (s1 NTT)
+ * Verify:   0x01 + 8 (amount) + 40 (salt) + 1024 (s1 NTT) = 1073 bytes
+ *
+ * The signed message is computed ON-CHAIN as:
+ *   nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
+ * The caller never supplies the message -- it's derived from account state.
  */
 
 import { describe, it } from "node:test";
@@ -27,7 +31,6 @@ import {
 
 describe("Falcon NTT", () => {
   it("forward then inverse NTT round-trips", () => {
-    // Create a small test polynomial
     const coeffs = Array.from({length: 512}, (_, i) => i % Q);
     const ntt = nttForward(coeffs);
     const recovered = nttInverse(ntt);
@@ -55,7 +58,6 @@ describe("Falcon NTT", () => {
     const prepared = preparePubkey(h);
     const bytes = serializePreparedPk(prepared);
     assert.strictEqual(bytes.length, 1024);
-    // Check first coefficient encoding (LE u16)
     const first = bytes[0] | (bytes[1] << 8);
     assert.strictEqual(first, prepared[0]);
   });
@@ -99,57 +101,40 @@ describe("FalconRegistry: register instruction (NTT)", () => {
   });
 });
 
-describe("FalconRegistry: verify instruction (real Falcon)", () => {
+describe("FalconRegistry: verify instruction (on-chain message)", () => {
   const salt = new Uint8Array(40);
   crypto.getRandomValues(salt);
-  const msg = new Uint8Array([108, 101, 97, 110, 45, 112, 113, 99]); // "lean-pqc"
   const s1Ntt = new Uint8Array(1024);
   crypto.getRandomValues(s1Ntt);
 
-  it("produces correct layout: tag + amount + salt + msgLen + msg + s1", () => {
-    const ix = buildRegistryVerifyInstruction(1000000n, salt, msg, s1Ntt);
-    // 1 + 8 + 40 + 8 + 8 + 1024 = 1089
-    assert.strictEqual(ix.length, 1 + 8 + 40 + 8 + msg.length + 1024);
+  it("produces correct layout: tag(1) + amount(8) + salt(40) + s1(1024) = 1073", () => {
+    const ix = buildRegistryVerifyInstruction(1000000n, salt, s1Ntt);
+    assert.strictEqual(ix.length, 1073);
     assert.strictEqual(ix[0], 0x01);
   });
 
-  it("amount encoded correctly at offset 1", () => {
-    const ix = buildRegistryVerifyInstruction(1000000n, salt, msg, s1Ntt);
+  it("amount encoded correctly at offset 1 (LE u64)", () => {
+    const ix = buildRegistryVerifyInstruction(1000000n, salt, s1Ntt);
     const view = new DataView(ix.buffer, ix.byteOffset);
     assert.strictEqual(view.getBigUint64(1, true), 1000000n);
   });
 
   it("salt at offset 9", () => {
-    const ix = buildRegistryVerifyInstruction(1000n, salt, msg, s1Ntt);
+    const ix = buildRegistryVerifyInstruction(1000n, salt, s1Ntt);
     assert.deepStrictEqual(ix.slice(9, 49), salt);
   });
 
-  it("msgLen at offset 49", () => {
-    const ix = buildRegistryVerifyInstruction(1000n, salt, msg, s1Ntt);
-    const view = new DataView(ix.buffer, ix.byteOffset);
-    assert.strictEqual(view.getBigUint64(49, true), BigInt(msg.length));
-  });
-
-  it("message at offset 57", () => {
-    const ix = buildRegistryVerifyInstruction(1000n, salt, msg, s1Ntt);
-    assert.deepStrictEqual(ix.slice(57, 57 + msg.length), msg);
-  });
-
-  it("s1 NTT at end", () => {
-    const ix = buildRegistryVerifyInstruction(1000n, salt, msg, s1Ntt);
-    assert.deepStrictEqual(ix.slice(57 + msg.length), s1Ntt);
+  it("s1 NTT at offset 49", () => {
+    const ix = buildRegistryVerifyInstruction(1000n, salt, s1Ntt);
+    assert.deepStrictEqual(ix.slice(49, 1073), s1Ntt);
   });
 
   it("rejects salt != 40 bytes", () => {
-    assert.throws(() => buildRegistryVerifyInstruction(1000n, new Uint8Array(39), msg, s1Ntt), /40/);
+    assert.throws(() => buildRegistryVerifyInstruction(1000n, new Uint8Array(39), s1Ntt), /40/);
   });
 
   it("rejects s1 != 1024 bytes", () => {
-    assert.throws(() => buildRegistryVerifyInstruction(1000n, salt, msg, new Uint8Array(1023)), /1024/);
-  });
-
-  it("rejects message >= 96 bytes", () => {
-    assert.throws(() => buildRegistryVerifyInstruction(1000n, salt, new Uint8Array(96), s1Ntt), /96/);
+    assert.throws(() => buildRegistryVerifyInstruction(1000n, salt, new Uint8Array(1023)), /1024/);
   });
 
   it("verify IX builder sets correct account metas (4 accounts)", () => {
@@ -161,7 +146,7 @@ describe("FalconRegistry: verify instruction (real Falcon)", () => {
 
     const ix = buildRegistryVerifyIx({
       programId, authority, registryPda, vault, dest,
-      amount: 1000n, salt, message: msg, s1NttBytes: s1Ntt,
+      amount: 1000n, salt, s1NttBytes: s1Ntt,
     });
 
     assert.strictEqual(ix.keys.length, 4);
@@ -170,14 +155,14 @@ describe("FalconRegistry: verify instruction (real Falcon)", () => {
     assert.strictEqual(ix.keys[2].isWritable, true); // vault
     assert.strictEqual(ix.keys[3].isWritable, true); // dest
     assert.strictEqual(ix.data[0], 0x01);
+    assert.strictEqual(ix.data.length, 1073);
   });
 
   it("TX size with Falcon verify fits in v1 TX", () => {
-    // With registry: salt(40) + msg(20) + s1_ntt(1024) + overhead
     const txOverhead = 64 + 32 + 1 + 32; // sig + blockhash + compact + program
     const accountRefs = 4 * 32;
     const ixHeader = 4; // program idx + account count + data len
-    const ixData = 1 + 8 + 40 + 8 + 20 + 1024; // tag+amount+salt+msgLen+msg+s1
+    const ixData = 1073; // tag+amount+salt+s1
 
     const total = txOverhead + accountRefs + ixHeader + ixData;
     assert.ok(total < 4096,

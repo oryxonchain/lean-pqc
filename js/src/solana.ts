@@ -165,10 +165,19 @@ export function buildRegistryRegisterInstruction(preparedPkBytes: Uint8Array): U
  *
  * Use serializeS1Ntt() from falcon-ntt.ts to NTT-transform s1 before calling.
  */
+/**
+ * Build FalconRegistry verify instruction data.
+ *
+ * Layout: tag(1) + amount(8) + salt(40) + s1Ntt(1024) = 1073 bytes
+ *
+ * The signed message is computed ON-CHAIN as:
+ *   msg = nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
+ * The caller signs this message offchain (knowing the nonce, amount, vault, dest)
+ * and the program recomputes it to verify the signature matches.
+ */
 export function buildRegistryVerifyInstruction(
   amount: bigint,
   salt: Uint8Array,
-  message: Uint8Array,
   s1NttBytes: Uint8Array
 ): Uint8Array {
   if (salt.length !== 40) {
@@ -177,19 +186,13 @@ export function buildRegistryVerifyInstruction(
   if (s1NttBytes.length !== 1024) {
     throw new Error(`s1 NTT must be 1024 bytes, got ${s1NttBytes.length}`);
   }
-  if (message.length >= 96) {
-    throw new Error(`Message must be < 96 bytes for single-block SHAKE, got ${message.length}`);
-  }
-  // tag(1) + amount(8) + salt(40) + msgLen(8) + msg(var) + s1(1024)
-  const totalLen = 1 + 8 + 40 + 8 + message.length + 1024;
-  const ix = new Uint8Array(totalLen);
+  // tag(1) + amount(8) + salt(40) + s1(1024) = 1073
+  const ix = new Uint8Array(1073);
   const view = new DataView(ix.buffer);
   ix[0] = 0x01; // verify tag
   view.setBigUint64(1, amount, true); // LE
   ix.set(salt, 9);
-  view.setBigUint64(49, BigInt(message.length), true); // LE
-  ix.set(message, 57);
-  ix.set(s1NttBytes, 57 + message.length);
+  ix.set(s1NttBytes, 49);
   return ix;
 }
 
@@ -234,7 +237,6 @@ export function buildRegistryVerifyIx(params: {
   dest: Uint8Array;
   amount: bigint;
   salt: Uint8Array;
-  message: Uint8Array;
   s1NttBytes: Uint8Array;
 }): {
   programId: Uint8Array;
@@ -249,7 +251,7 @@ export function buildRegistryVerifyIx(params: {
       { pubkey: params.vault, isSigner: false, isWritable: true },
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
-    data: buildRegistryVerifyInstruction(params.amount, params.salt, params.message, params.s1NttBytes),
+    data: buildRegistryVerifyInstruction(params.amount, params.salt, params.s1NttBytes),
   };
 }
 
