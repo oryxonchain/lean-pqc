@@ -27,6 +27,12 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
   SolanaM.require (ix.len >= registerIxDataSize.toUInt64) Err.invalidInstructionData
   let regData := AccountView.dataPtr registry
+  -- If authority is already set (nonzero), require the CURRENT authority to sign.
+  -- This prevents unauthorized takeover of an existing registry.
+  let hasAuthority ← loadU64 regData 0
+  if hasAuthority != 0 then do
+    let currentAuthOk ← pubkeyEq regData (AccountView.keyPtr authority)
+    SolanaM.require currentAuthOk Err.illegalOwner
   memcpy regData (AccountView.keyPtr authority) 32
   memcpy (regData + pkOffset) (ix.ptr + 1) preparedPkSize.toUInt64
   storeU64 regData nonceOffset 0
@@ -64,6 +70,11 @@ def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
   SolanaM.require destW Err.invalidAccountData
   let sameAcc ← pubkeyEq (AccountView.keyPtr vault) (AccountView.keyPtr dest)
   SolanaM.require (!sameAcc) Err.invalidArgument
+  -- Prevent aliasing: registry must not be vault or dest
+  let regIsVault ← pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr vault)
+  SolanaM.require (!regIsVault) Err.invalidArgument
+  let regIsDest ← pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr dest)
+  SolanaM.require (!regIsDest) Err.invalidArgument
   SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 1
   let saltPtr := ix.ptr + 9
