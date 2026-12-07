@@ -31,6 +31,18 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   memcpy (regData + pkOffset) (ix.ptr + 1) preparedPkSize.toUInt64
   storeU64 regData nonceOffset 0
   log "lean-pqc: falcon pk registered"
+/-- Verify IX data layout:
+    [0]        tag (0x01)
+    [1..9]     amount (u64 LE)
+    [9..49]    salt (40 bytes, random nonce for SHAKE-256)
+    [49..1073] s1Ntt (1024 bytes, Falcon sig in NTT form)
+
+    The signed message is computed ON-CHAIN as:
+      msg = nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
+    This binds the signature to the exact transfer parameters.
+    The caller cannot supply a different message. -/
+def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
+
 @[inline] def processVerify (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice)
     (progId : Ptr) : SolanaM Unit := do
   let signed ← AccountView.isSigner authority
@@ -52,20 +64,26 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
   SolanaM.require destW Err.invalidAccountData
   let sameAcc ← pubkeyEq (AccountView.keyPtr vault) (AccountView.keyPtr dest)
   SolanaM.require (!sameAcc) Err.invalidArgument
-  SolanaM.require (ix.len >= 1081) Err.invalidInstructionData
+  SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
   let amount ← loadU64 ix.ptr 1
   let saltPtr := ix.ptr + 9
-  let msgLen ← loadU64 ix.ptr 49
-  SolanaM.require (msgLen < 96) Err.invalidInstructionData
-  let msgPtr := ix.ptr + 57
-  let s1Ntt := ix.ptr + 57 + msgLen
-  SolanaM.require (ix.len >= 57 + msgLen + 1024) Err.invalidInstructionData
-  let hNtt := regData + pkOffset
-  let valid ← falconVerifyNtt hNtt s1Ntt saltPtr msgPtr msgLen
-  SolanaM.require valid Err.invalidArgument
+  let s1Ntt := ix.ptr + 49
+  -- Read nonce BEFORE increment
   let nonce ← loadU64 regData nonceOffset
+  -- Build message on-chain: nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
+  let msgBuf ← stackAlloc 80
+  storeU64 msgBuf 0 nonce
+  storeU64 msgBuf 8 amount
+  memcpy (msgBuf + 16) (AccountView.keyPtr vault) 32
+  memcpy (msgBuf + 48) (AccountView.keyPtr dest) 32
+  -- Falcon-512 verification with on-chain message
+  let hNtt := regData + pkOffset
+  let valid ← falconVerifyNtt hNtt s1Ntt saltPtr msgBuf 80
+  SolanaM.require valid Err.invalidArgument
+  -- Increment nonce (anti-replay)
   let newNonce ← checkedAdd64 nonce 1
   storeU64 regData nonceOffset newNonce
+  -- Transfer
   transferLamports vault dest amount
   log "lean-pqc: falcon-512 verified, transfer ok"
 def entrypoint (input : Ptr) : SolanaM Unit := do
