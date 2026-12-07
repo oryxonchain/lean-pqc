@@ -283,3 +283,6 @@ export function buildPqVerifyInstruction(params: {
     data: buildWithdrawInstruction(params.key, params.amount, params.nonce, params.dest),
   };
 }
+
+/** Mainnet program ID for the Falcon Key Registry. */
+export const FALCON_REGISTRY_PROGRAM_ID = "C9b7EvCEDdbPUvB5yNvDR7Hb3ZWgW8sLHUb4gma1Nna6";

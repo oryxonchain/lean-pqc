@@ -22,3 +22,4 @@ export {
   serializeS1Ntt,
   Q, N, PSI, PSI_INV, N_INV,
 } from "./falcon-ntt";
+export { FALCON_REGISTRY_PROGRAM_ID } from "./solana";
