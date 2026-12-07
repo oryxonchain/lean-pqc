@@ -64,8 +64,8 @@ WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on main
 
 | Program | Binary | Status |
 |---|---|---|
-| PqcVaultSha256 | 2,848 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 11,824 B | Certified. Full Falcon-512 verification. Mainnet: `C9b7EvCEDdbPUvB5yNvDR7Hb3ZWgW8sLHUb4gma1Nna6` |
+| PqcVaultSha256 | 3,520 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
+| FalconRegistry | 11,824 B | Certified. Full Falcon-512 verification. Mainnet (testing, not production): `C9b7EvCEDdbPUvB5yNvDR7Hb3ZWgW8sLHUb4gma1Nna6` |
 | PqcVault | - | Cannot compile. Needs sol_keccak256 in lean-svm ([issue #17](https://github.com/aeyakovenko/lean-svm/issues/17)). |
 
 ## Theorems
@@ -126,7 +126,6 @@ All hash and signature primitives tested at `#eval` time. CI catches any FAIL.
 ## What's next
 
 1. **End-to-end with real PQClean Falcon signature** on mainnet
-2. **End-to-end with real PQClean Falcon signature** on mainnet
 3. **ML-DSA NTT** from pq-crystals/dilithium to unblock ML-DSA e2e
 4. **SPHINCS+ reference vector test** to validate the full verify pipeline
 5. **Multi-block SHAKE-256** for messages > 96 bytes
