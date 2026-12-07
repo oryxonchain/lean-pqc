@@ -5,7 +5,7 @@
    "type": "git",
    "subDir": null,
    "scope": "",
-   "rev": "03d9f4f13317302b36c2e708e0324e96bb85b4da",
+   "rev": "0bf03527d7fb8c0872b9dfb488f173766e93a1d6",
    "name": "«lean-svm»",
    "manifestFile": "lake-manifest.json",
    "inputRev": "main",

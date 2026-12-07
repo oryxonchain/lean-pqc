@@ -24,7 +24,6 @@ import LeanPqc.Sphincs.Hash
 import LeanPqc.Sphincs.Verify
 import LeanPqc.Sphincs.Encoding
 import LeanPqc.Sphincs.Proofs
-import LeanPqc.Keccak256
 import LeanPqc.Poko
 import LeanPqc.Multisig.Types
 import LeanPqc.Multisig.Verify

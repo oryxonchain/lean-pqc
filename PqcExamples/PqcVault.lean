@@ -2,12 +2,8 @@
   PqcExamples.PqcVault
   Post-quantum secured vault for Solana, using the lean-svm API.
 
-  ⚠️  VERIFICATION MODEL — NOT DEPLOYABLE YET
-  This program builds against the lean-svm API and all proofs are
-  kernel-checked, but it cannot compile to sBPF until lean-svm adds
-  the sol_keccak256 syscall (see https://github.com/aeyakovenko/lean-svm/issues/17).
-  Uses our sysKeccak256 model (LeanPqc.Keccak256) which follows the same
-  interface as lean-svm's sysSha256 and will be a drop-in replacement.
+  Uses lean-svm's native sol_keccak256 syscall model (LeanSVM.Runtime.sysKeccak256),
+  added in lean-svm PR #27 (https://github.com/aeyakovenko/lean-svm/pull/27).
 
   Accounts:
     0. `[signer]`   Authority
@@ -28,10 +24,8 @@
   signature verification. Even if Ed25519 falls, funds are safe.
 -/
 import LeanSVM
-import LeanPqc.Keccak256
 
 open LeanSVM
-open LeanPqc (keccak)
 
 namespace PqcExamples.PqcVault
 
@@ -59,7 +53,7 @@ def verifyOneElement (ixPtr : Ptr) (sigOffset pkOffset : UInt64) : SolanaM Bool 
   -- Allocate 32 bytes for hash result
   let hashBuf ← stackAlloc 32
   -- Hash sig element with Keccak-256 (our sysKeccak256 model)
-  let rc ← keccak sliceDesc 1 hashBuf
+  let rc ← keccak256 sliceDesc 1 hashBuf
   SolanaM.require (rc == 0) Err.invalidArgument
   -- Compare hash against pk element
   pubkeyEq hashBuf (ixPtr + pkOffset)
