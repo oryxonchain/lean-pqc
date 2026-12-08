@@ -29,4 +29,5 @@ import LeanPqc.Multisig.Types
 import LeanPqc.Multisig.Verify
 import LeanPqc.Multisig.Proofs
 import LeanPqc.Hash.KeccakSvm
+import LeanPqc.Falcon.NttRoots
 import LeanPqc.Falcon.SvmVerify

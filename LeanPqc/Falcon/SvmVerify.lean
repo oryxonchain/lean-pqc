@@ -13,9 +13,11 @@
 -/
 import LeanSVM
 import LeanPqc.Hash.KeccakSvm
+import LeanPqc.Falcon.NttRoots
 
 open LeanSVM
 open LeanPqc.Hash.KeccakSvm
+open LeanPqc.Falcon.NttRoots
 
 namespace LeanPqc.Falcon.SvmVerify
 
@@ -130,142 +132,209 @@ def hashToPointSvm (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) (msgLen : UInt64)
           sample f (pos + 2) count
   sample 8192 0 0
 
-/-! ### NTT forward transform (no extra stack buffer) -/
+/-! ### Falcon 3-phase iterative NTT -/
 
-/-- Psi-twist: multiply poly[i] by psi^i mod q, in-place.
-    Uses running accumulator instead of precomputed table. -/
-def psiTwistInPlace (poly : Ptr) : Nat → UInt64 → SolanaM Unit
-  | 0, _ => SolanaM.pure ()
-  | n + 1, acc => do
-    let i := (511 - n).toUInt64
-    let a ← ldC poly i
-    svC poly i ((a * acc) % qVal)
-    psiTwistInPlace poly n ((acc * psiVal) % qVal)
-
-/-! ### NTT forward and inverse transforms -/
-
-/-- Compute psi^e mod q via repeated squaring. -/
-def psiPow (e : UInt64) : SolanaM UInt64 :=
-  let rec go (fuel : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
-    match fuel with
-    | 0 => SolanaM.pure acc
-    | f + 1 =>
-      if e == 0 then SolanaM.pure acc
-      else do
-        let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
-        go f ((base * base) % qVal) (e / 2) acc'
-  go 20 psiVal e 1
-
-/-- Compute psi_inv^e mod q via repeated squaring. -/
-def psiInvPow (e : UInt64) : SolanaM UInt64 :=
-  let rec go (fuel : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
-    match fuel with
-    | 0 => SolanaM.pure acc
-    | f + 1 =>
-      if e == 0 then SolanaM.pure acc
-      else do
-        let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
-        go f ((base * base) % qVal) (e / 2) acc'
-  go 20 psiInvVal e 1
-
-/-- NTT forward butterfly: Cooley-Tukey DIT matching JS nttForward.
-    9 layers: m = 2, 4, 8, ..., 512 (halfM = 1, 2, 4, ..., 256).
-    Twiddle = psi^(k * omegaStep) where omegaStep = 1024/m.
-    When wIdx >= 512, negate (psi^512 = -1 mod q). -/
-def nttForwardButterfly (poly : Ptr) : SolanaM Unit := do
-  -- 9 layers: m doubles from 2 to 512
-  let rec stage (fuel : Nat) (halfM : UInt64) : SolanaM Unit :=
+/-- Deinterleave one group: even/odd split in-place using tmp buffer.
+    Operates on poly[offset .. offset+len-1]. -/
+def deinterleaveGroup (poly tmp : Ptr) (offset len : UInt64) : SolanaM Unit := do
+  let half := len / 2
+  memcpy tmp (poly + offset * 2) (len * 2)
+  let rec loop (fuel : Nat) (i : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
     | f + 1 => do
-      if halfM > 256 then SolanaM.pure ()
+      if i >= half then SolanaM.pure ()
       else do
-        let m := halfM * 2
-        let omegaStep := 1024 / m
-        let rec groups (fuel2 : Nat) (j : UInt64) : SolanaM Unit :=
-          match fuel2 with
-          | 0 => SolanaM.pure ()
-          | g + 1 => do
-            if j >= 512 then SolanaM.pure ()
-            else do
-              let rec butterflies (fuel3 : Nat) (k : UInt64) : SolanaM Unit :=
-                match fuel3 with
-                | 0 => SolanaM.pure ()
-                | h + 1 => do
-                  if k >= halfM then SolanaM.pure ()
-                  else do
-                    let wIdx := (k * omegaStep) % 1024
-                    let w ← if wIdx < 512 then psiPow wIdx
-                             else do let p ← psiPow (wIdx - 512); SolanaM.pure (qVal - p)
-                    let u ← ldC poly (j + k)
-                    let v ← ldC poly (j + k + halfM)
-                    let vw := (v * w) % qVal
-                    svC poly (j + k) ((u + vw) % qVal)
-                    svC poly (j + k + halfM) ((u + qVal - vw) % qVal)
-                    butterflies h (k + 1)
-              butterflies 512 0
-              groups g (j + m)
-        groups 512 0
-        stage f (halfM * 2)
-  stage 10 1
+        let e ← ldC tmp (i * 2)
+        let o ← ldC tmp (i * 2 + 1)
+        svC poly (offset + i) e
+        svC poly (offset + half + i) o
+        loop f (i + 1)
+  loop 512 0
 
-/-- Full NTT forward: psi-twist then CT DIT butterfly. -/
-def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
-  psiTwistInPlace poly 512 1
-  nttForwardButterfly poly
-
-/-- NTT inverse butterfly: Gentleman-Sande DIF matching JS nttInverse.
-    9 layers: m = 512, 256, ..., 2.
-    Twiddle = psi_inv^(k * omegaStep) where omegaStep = 1024/m.
-    When wIdx >= 512, negate. -/
-def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
-  let rec stage (fuel : Nat) (m : UInt64) : SolanaM Unit :=
+/-- Phase 1: Top-down deinterleave. Level k: 2^k groups of size 512/2^k.
+    9 levels for N=512 (but we stop at len=2 since base case handles that). -/
+def nttDeinterleavePhase (poly tmp : Ptr) : SolanaM Unit := do
+  -- Level 0: 1 group of 512
+  deinterleaveGroup poly tmp 0 512
+  -- Level 1: 2 groups of 256
+  let rec level (fuel : Nat) (numGroups groupSize : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
     | f + 1 => do
-      if m < 2 then SolanaM.pure ()
+      if groupSize < 4 then SolanaM.pure ()  -- stop before pairs
       else do
-        let halfM := m / 2
-        let omegaStep := 1024 / m
-        let rec groups (fuel2 : Nat) (j : UInt64) : SolanaM Unit :=
-          match fuel2 with
+        let rec groups (gfuel : Nat) (g : UInt64) : SolanaM Unit :=
+          match gfuel with
           | 0 => SolanaM.pure ()
-          | g + 1 => do
-            if j >= 512 then SolanaM.pure ()
+          | gf + 1 => do
+            if g >= numGroups then SolanaM.pure ()
             else do
-              let rec butterflies (fuel3 : Nat) (k : UInt64) : SolanaM Unit :=
-                match fuel3 with
-                | 0 => SolanaM.pure ()
-                | h + 1 => do
-                  if k >= halfM then SolanaM.pure ()
-                  else do
-                    let wIdx := (k * omegaStep) % 1024
-                    let w ← if wIdx < 512 then psiInvPow wIdx
-                             else do let p ← psiInvPow (wIdx - 512); SolanaM.pure (qVal - p)
-                    let u ← ldC poly (j + k)
-                    let v ← ldC poly (j + k + halfM)
-                    svC poly (j + k) ((u + v) % qVal)
-                    svC poly (j + k + halfM) (((u + qVal - v) * w) % qVal)
-                    butterflies h (k + 1)
-              butterflies 512 0
-              groups g (j + m)
+              deinterleaveGroup poly tmp (g * groupSize) groupSize
+              groups gf (g + 1)
         groups 512 0
-        stage f halfM
-  stage 10 512
+        level f (numGroups * 2) (groupSize / 2)
+  level 8 2 256
 
-/-- Scale by N_INV and undo psi twist: multiply poly[i] by N_INV * psi_inv^i. -/
-def scaleAndInvTwist (poly : Ptr) : Nat → UInt64 → SolanaM Unit
-  | 0, _ => SolanaM.pure ()
-  | n + 1, acc => do
-    let i := (511 - n).toUInt64
-    let a ← ldC poly i
-    svC poly i ((a * ((nInvVal * acc) % qVal)) % qVal)
-    scaleAndInvTwist poly n ((acc * psiInvVal) % qVal)
+/-- Phase 2: Base case butterflies. 256 pairs with sqr1=1479. -/
+def nttBaseCasePhase (poly : Ptr) : SolanaM Unit := do
+  let rec loop (fuel : Nat) (j : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if j >= 512 then SolanaM.pure ()
+      else do
+        let a ← ldC poly j
+        let b ← ldC poly (j + 1)
+        let bw := (b * 1479) % qVal
+        svC poly j ((a + bw) % qVal)
+        svC poly (j + 1) ((a + qVal - bw) % qVal)
+        loop f (j + 2)
+  loop 256 0
 
-/-- Full inverse NTT: GS DIF butterfly, then scale + inv-twist. -/
-def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
-  nttInvButterfly poly
-  scaleAndInvTwist poly 512 1
+/-- Merge one group of size `len` using forward roots. -/
+def mergeGroup (poly : Ptr) (offset len : UInt64) (tmp : Ptr) : SolanaM Unit := do
+  let half := len / 2
+  -- Read even/odd halves, apply twiddles, write interleaved
+  memcpy tmp (poly + offset * 2) (len * 2)
+  let rec loop (fuel : Nat) (i : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if i >= half then SolanaM.pure ()
+      else do
+        let w := getFwdRoot len i
+        let e ← ldC tmp i
+        let o ← ldC tmp (half + i)
+        let ow := (o * w) % qVal
+        svC poly (offset + i * 2) ((e + ow) % qVal)
+        svC poly (offset + i * 2 + 1) ((e + qVal - ow) % qVal)
+        loop f (i + 1)
+  loop 512 0
+
+/-- Phase 3: Bottom-up merge. Level k: 2^(8-k) groups of size 2^(k+2).
+    8 levels: group sizes 4, 8, 16, ..., 512. -/
+def nttMergePhase (poly tmp : Ptr) : SolanaM Unit := do
+  let rec level (fuel : Nat) (numGroups groupSize : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if groupSize > 512 then SolanaM.pure ()
+      else do
+        let rec groups (gfuel : Nat) (g : UInt64) : SolanaM Unit :=
+          match gfuel with
+          | 0 => SolanaM.pure ()
+          | gf + 1 => do
+            if g >= numGroups then SolanaM.pure ()
+            else do
+              mergeGroup poly (g * groupSize) groupSize tmp
+              groups gf (g + 1)
+        groups 512 0
+        level f (numGroups / 2) (groupSize * 2)
+  level 9 128 4
+
+/-- Full forward NTT: deinterleave, base case, merge. -/
+def nttForwardSvm (poly tmp : Ptr) : SolanaM Unit := do
+  nttDeinterleavePhase poly tmp
+  nttBaseCasePhase poly
+  nttMergePhase poly tmp
+
+/-- Split one group in NTT domain using inverse roots. -/
+def splitGroup (poly : Ptr) (offset len : UInt64) (tmp : Ptr) : SolanaM Unit := do
+  let half := len / 2
+  memcpy tmp (poly + offset * 2) (len * 2)
+  let rec loop (fuel : Nat) (i : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if i >= half then SolanaM.pure ()
+      else do
+        let w := getInvRoot len i
+        let a ← ldC tmp (i * 2)
+        let b ← ldC tmp (i * 2 + 1)
+        svC poly (offset + i) ((6145 * ((a + b) % qVal)) % qVal)
+        svC poly (offset + half + i) ((6145 * (((a + qVal - b) % qVal) * w) % qVal) % qVal)
+        loop f (i + 1)
+  loop 512 0
+
+/-- Inverse NTT phase 1: Top-down split (reverse of merge). -/
+def inttSplitPhase (poly tmp : Ptr) : SolanaM Unit := do
+  -- Split from large to small: 512, 256, ..., 4
+  let rec level (fuel : Nat) (numGroups groupSize : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if groupSize < 4 then SolanaM.pure ()
+      else do
+        let rec groups (gfuel : Nat) (g : UInt64) : SolanaM Unit :=
+          match gfuel with
+          | 0 => SolanaM.pure ()
+          | gf + 1 => do
+            if g >= numGroups then SolanaM.pure ()
+            else do
+              splitGroup poly (g * groupSize) groupSize tmp
+              groups gf (g + 1)
+        groups 512 0
+        level f (numGroups * 2) (groupSize / 2)
+  level 9 1 512
+
+/-- Inverse NTT phase 2: Base case inverse butterflies with inv(sqr1)=10810. -/
+def inttBaseCasePhase (poly : Ptr) : SolanaM Unit := do
+  let rec loop (fuel : Nat) (j : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if j >= 512 then SolanaM.pure ()
+      else do
+        let a ← ldC poly j
+        let b ← ldC poly (j + 1)
+        svC poly j ((6145 * ((a + b) % qVal)) % qVal)
+        svC poly (j + 1) ((6145 * (((a + qVal - b) % qVal) * 10810) % qVal) % qVal)
+        loop f (j + 2)
+  loop 256 0
+
+/-- Interleave one group: reverse of deinterleave. -/
+def interleaveGroup (poly tmp : Ptr) (offset len : UInt64) : SolanaM Unit := do
+  let half := len / 2
+  memcpy tmp (poly + offset * 2) (len * 2)
+  let rec loop (fuel : Nat) (i : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if i >= half then SolanaM.pure ()
+      else do
+        let e ← ldC tmp i
+        let o ← ldC tmp (half + i)
+        svC poly (offset + i * 2) e
+        svC poly (offset + i * 2 + 1) o
+        loop f (i + 1)
+  loop 512 0
+
+/-- Inverse NTT phase 3: Bottom-up interleave. -/
+def inttInterleavePhase (poly tmp : Ptr) : SolanaM Unit := do
+  let rec level (fuel : Nat) (numGroups groupSize : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if groupSize > 512 then SolanaM.pure ()
+      else do
+        let rec groups (gfuel : Nat) (g : UInt64) : SolanaM Unit :=
+          match gfuel with
+          | 0 => SolanaM.pure ()
+          | gf + 1 => do
+            if g >= numGroups then SolanaM.pure ()
+            else do
+              interleaveGroup poly tmp (g * groupSize) groupSize
+              groups gf (g + 1)
+        groups 512 0
+        level f (numGroups / 2) (groupSize * 2)
+  level 8 128 4
+
+/-- Full inverse NTT: split, base case, interleave. -/
+def nttInverseSvm (poly tmp : Ptr) : SolanaM Unit := do
+  inttSplitPhase poly tmp
+  inttBaseCasePhase poly
+  inttInterleavePhase poly tmp
 
 def pointwiseMul (a b result : Ptr) : Nat → SolanaM Unit
   | 0 => SolanaM.pure ()
@@ -295,69 +364,37 @@ def sqNorm (p : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
     let centered := if v > qVal / 2 then v - qVal else v
     sqNorm p (acc + centered * centered) n
 
-/-! ### Full on-chain Falcon-512 verification -/
-
-/-! ### Schoolbook negacyclic multiply -/
-
-/-- Schoolbook multiply: result[k] += a[i] * b[j] mod q mod (x^n+1).
-    For i+j < n: result[i+j] += a[i]*b[j]
-    For i+j >= n: result[i+j-n] -= a[i]*b[j] (negacyclic wrap) -/
-def schoolbookMul (a b result : Ptr) : SolanaM Unit := do
-  -- Zero the result buffer first
-  memset result 0 1024
-  -- Outer loop over a[i]
-  let rec outerLoop (fuelI : Nat) : SolanaM Unit :=
-    match fuelI with
-    | 0 => SolanaM.pure ()
-    | fi + 1 => do
-      let i := (511 - fi).toUInt64
-      let ai ← ldC a i
-      if ai != 0 then do
-        -- Inner loop over b[j]
-        let rec innerLoop (fuelJ : Nat) : SolanaM Unit :=
-          match fuelJ with
-          | 0 => SolanaM.pure ()
-          | fj + 1 => do
-            let j := (511 - fj).toUInt64
-            let bj ← ldC b j
-            if bj != 0 then do
-              let prod := (ai * bj) % qVal
-              let idx := i + j
-              if idx < 512 then do
-                let cur ← ldC result idx
-                svC result idx ((cur + prod) % qVal)
-              else do
-                let wrapIdx := idx - 512
-                let cur ← ldC result wrapIdx
-                svC result wrapIdx ((cur + qVal - prod) % qVal)
-            innerLoop fj
-        innerLoop 512
-      outerLoop fi
-  outerLoop 512
-
-/-- Verify a Falcon-512 signature on-chain using schoolbook multiply.
-    h: public key polynomial (512 x u16, 1024 bytes, coefficient domain)
-    s1: signature polynomial (512 x u16, 1024 bytes, coefficient domain)
-    saltPtr: 40-byte salt
-    msgPtr: message bytes
-    msgLen: message length (must be < 96 for single-block SHAKE-256) -/
-def falconVerifyNtt (h s1 saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
-  -- Allocate buffers
+/-- Verify a Falcon-512 signature on-chain.
+    hNtt: prepared public key in NTT form (512 x u16, 1024 bytes, on-chain)
+    s1Ntt: signature s1 in NTT form (512 x u16, 1024 bytes, in IX data)
+    saltPtr: 40-byte salt, msgPtr: message, msgLen: msg length (<96) -/
+def falconVerifyNtt (hNtt s1Ntt saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
   let st ← stackAlloc 200
   let cBuf ← stackAlloc 40
   let bBuf ← stackAlloc 200
-  let cPoly ← stackAlloc 1024    -- hashToPoint output (coefficient domain)
-  let s1hPoly ← stackAlloc 1024  -- s1*h product (coefficient domain)
+  let cPoly ← stackAlloc 1024
+  let s1hPoly ← stackAlloc 1024
+  let nttTmp ← stackAlloc 1024
   memset cPoly 0 1024
-  -- hashToPoint (produces coefficients in coefficient domain)
+  memset s1hPoly 0 1024
+  -- hashToPoint -> c (coefficient domain)
   hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
-  -- s1h = s1 * h (schoolbook negacyclic multiply, coefficient domain)
-  schoolbookMul s1 h s1hPoly
-  -- s0 = c - s1h (both in coefficient domain)
+  -- Forward NTT c
+  nttForwardSvm cPoly nttTmp
+  -- s1h_ntt = s1_ntt * h_ntt (pointwise, NTT domain)
+  pointwiseMul s1Ntt hNtt s1hPoly 512
+  -- Inverse NTT s1h -> coefficient domain
+  nttInverseSvm s1hPoly nttTmp
+  -- Inverse NTT c back to coefficient domain (we NTT'd it in place)
+  nttInverseSvm cPoly nttTmp
+  -- s0 = c - s1h (coefficient domain)
   polySub cPoly s1hPoly cPoly 512
-  -- Norm check: ||s0||^2 + ||s1||^2 <= beta^2
+  -- ||s0||^2
   let n0 ← sqNorm cPoly 0 512
-  let n1 ← sqNorm s1 0 512
+  -- Need ||s1||^2 in coefficient domain. Copy s1Ntt, inverse NTT.
+  memcpy cPoly s1Ntt 1024
+  nttInverseSvm cPoly nttTmp
+  let n1 ← sqNorm cPoly 0 512
   SolanaM.pure (n0 + n1 <= betaSq)
 
 end LeanPqc.Falcon.SvmVerify
