@@ -144,3 +144,60 @@ export function preparePubkey(h: number[]): number[] {
 export function serializeS1Ntt(s1: number[]): Uint8Array {
   return serializeCoeffs(ntt(s1));
 }
+
+// --- Butterfly NTT matching solana-falcon512 / Lean contract ---
+
+function _pm(b: number, e: number): number {
+  let r = 1; b %= Q;
+  while (e > 0) { if (e & 1) r = (r * b) % Q; b = (b * b) % Q; e >>= 1; }
+  return r;
+}
+const PSI_BF = 49;
+const PSI_INV_BF = _pm(PSI_BF, Q - 2);
+const N_INV_BF = _pm(512, Q - 2);
+
+function bitrev9(x: number): number {
+  let r = 0;
+  for (let i = 0; i < 9; i++) { r = (r << 1) | (x & 1); x >>= 1; }
+  return r;
+}
+
+const ZETAS_BF = Array.from({length: 512}, (_, k) => _pm(PSI_BF, bitrev9(k)));
+const INV_ZETAS_BF = Array.from({length: 512}, (_, k) => _pm(PSI_INV_BF, bitrev9(k)));
+
+
+export function nttButterfly(f: number[]): number[] {
+  const r = [...f];
+  let k = 1;
+  for (let len = 256; len >= 1; len >>= 1) {
+    for (let start = 0; start < 512; start += 2 * len) {
+      const z = ZETAS_BF[k];
+      for (let j = start; j < start + len; j++) {
+        const t = (r[j + len] * z) % Q;
+        r[j + len] = (r[j] + Q - t) % Q;
+        r[j] = (r[j] + t) % Q;
+      }
+      k++;
+    }
+  }
+  return r;
+}
+
+export function inttButterfly(f: number[]): number[] {
+  const r = [...f];
+  for (let len = 1; len <= 256; len <<= 1) {
+    const kBase = Math.floor(512 / (2 * len));
+    let groupIdx = 0;
+    for (let start = 0; start < 512; start += 2 * len) {
+      const z = INV_ZETAS_BF[kBase + groupIdx];
+      for (let j = start; j < start + len; j++) {
+        const u = r[j], v = r[j + len];
+        r[j] = (u + v) % Q;
+        r[j + len] = ((u + Q - v) * z) % Q;
+      }
+      groupIdx++;
+    }
+  }
+  for (let i = 0; i < 512; i++) r[i] = (r[i] * N_INV_BF) % Q;
+  return r;
+}
