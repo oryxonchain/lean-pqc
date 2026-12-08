@@ -194,79 +194,74 @@ def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
   psiTwistInPlace poly 512 1
   nttButterfly poly
 
+/-- Compute psi_inv^e mod q via repeated squaring. -/
+def psiInvPow (e : UInt64) : SolanaM UInt64 :=
+  let rec go (fuel : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
+    match fuel with
+    | 0 => SolanaM.pure acc
+    | f + 1 =>
+      if e == 0 then SolanaM.pure acc
+      else do
+        let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
+        go f ((base * base) % qVal) (e / 2) acc'
+  go 20 psiInvVal e 1
+
 /-- Inverse NTT butterfly: Gentleman-Sande DIF.
-    Reverse of forward: stages go half=1,2,4,...,256. -/
+    Matches JS nttInverse: 9 layers, m=512,256,...,2.
+    Twiddle = psi_inv^(k * omegaStep) where omegaStep = 1024/m.
+    When wIdx >= 512, negate (psi^512 = -1 mod q). -/
 def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
-  let rec stage (fuel : Nat) (half : UInt64) : SolanaM Unit :=
+  let rec stage (fuel : Nat) (m : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
     | f + 1 => do
-      if half > 256 then SolanaM.pure ()
+      if m < 2 then SolanaM.pure ()
       else do
-        let m := half * 2
-        let exp := 512 / m
-        -- Compute wBase = omega_inv^exp mod q
-        -- omega_inv = psi_inv^2 mod q = 8974^2 mod 12289 = 2859 (? let's compute)
-        -- Actually: omega = psi^2 = 3400, omega_inv = modInverse(3400, 12289)
-        -- 3400 * x ≡ 1 (mod 12289). x = 9523. So omega_inv = 9523.
-        let rec computeW (fuel2 : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
+        let halfM := m / 2
+        let omegaStep := 1024 / m
+        let rec groups (fuel2 : Nat) (j : UInt64) : SolanaM Unit :=
           match fuel2 with
-          | 0 => SolanaM.pure acc
-          | g + 1 =>
-            if e == 0 then SolanaM.pure acc
-            else do
-              let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
-              computeW g ((base * base) % qVal) (e / 2) acc'
-        let wBase ← computeW 20 2859 exp 1
-        let rec groups (fuel3 : Nat) (start : UInt64) : SolanaM Unit :=
-          match fuel3 with
           | 0 => SolanaM.pure ()
           | g + 1 => do
-            if start >= 512 then SolanaM.pure ()
+            if j >= 512 then SolanaM.pure ()
             else do
-              let rec butterflies (fuel4 : Nat) (j w : UInt64) : SolanaM Unit :=
-                match fuel4 with
+              let rec butterflies (fuel3 : Nat) (k : UInt64) : SolanaM Unit :=
+                match fuel3 with
                 | 0 => SolanaM.pure ()
                 | h + 1 => do
-                  if j >= half then SolanaM.pure ()
+                  if k >= halfM then SolanaM.pure ()
                   else do
-                    let u ← ldC poly (start + j)
-                    let v ← ldC poly (start + j + half)
-                    -- GS butterfly: u' = u + v, v' = (u - v) * w
-                    let uPlusV := (u + v) % qVal
-                    let uMinusV := (u + qVal - v) % qVal
-                    svC poly (start + j) uPlusV
-                    svC poly (start + j + half) ((uMinusV * w) % qVal)
-                    butterflies h (j + 1) ((w * wBase) % qVal)
-              butterflies 512 0 1
-              groups g (start + m)
+                    let wIdx := (k * omegaStep) % 1024
+                    let w ← if wIdx < 512 then
+                      psiInvPow wIdx
+                    else do
+                      let p ← psiInvPow (wIdx - 512)
+                      SolanaM.pure (qVal - p)
+                    let u ← ldC poly (j + k)
+                    let v ← ldC poly (j + k + halfM)
+                    svC poly (j + k) ((u + v) % qVal)
+                    svC poly (j + k + halfM) (((u + qVal - v) * w) % qVal)
+                    butterflies h (k + 1)
+              butterflies 512 0
+              groups g (j + m)
         groups 512 0
-        stage f (half * 2)
-  stage 10 1
+        stage f halfM
+  stage 10 512
 
-/-- Inverse psi-twist: multiply poly[i] by psi_inv^i mod q, in-place. -/
-def psiInvTwistInPlace (poly : Ptr) : Nat → UInt64 → SolanaM Unit
+/-- Scale by N_INV and undo psi twist: multiply poly[i] by N_INV * psi_inv^i. -/
+def scaleAndInvTwist (poly : Ptr) : Nat → UInt64 → SolanaM Unit
   | 0, _ => SolanaM.pure ()
   | n + 1, acc => do
     let i := (511 - n).toUInt64
     let a ← ldC poly i
-    svC poly i ((a * acc) % qVal)
-    psiInvTwistInPlace poly n ((acc * psiInvVal) % qVal)
+    svC poly i ((a * ((nInvVal * acc) % qVal)) % qVal)
+    scaleAndInvTwist poly n ((acc * psiInvVal) % qVal)
 
-/-- Scale all coefficients by N_INV mod q. -/
-def scaleByNInv (poly : Ptr) : Nat → SolanaM Unit
-  | 0 => SolanaM.pure ()
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let a ← ldC poly i
-    svC poly i ((a * nInvVal) % qVal)
-    scaleByNInv poly n
-
-/-- Full inverse NTT: inv butterfly, inv psi-twist, scale by 1/N. -/
+/-- Full inverse NTT matching JS nttInverse: GS butterfly, scale, inv-twist. -/
 def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
   nttInvButterfly poly
-  psiInvTwistInPlace poly 512 1
-  scaleByNInv poly 512
+  scaleAndInvTwist poly 512 1
+
 
 /-! ### NTT-domain operations -/
 
