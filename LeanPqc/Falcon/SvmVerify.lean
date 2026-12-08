@@ -142,57 +142,19 @@ def psiTwistInPlace (poly : Ptr) : Nat → UInt64 → SolanaM Unit
     svC poly i ((a * acc) % qVal)
     psiTwistInPlace poly n ((acc * psiVal) % qVal)
 
-/-- NTT butterfly: decimation-in-time, iterative.
-    Standard Cooley-Tukey with omega = psi^2 mod q = 3400.
-    9 stages for N=512. No extra buffers needed. -/
-def nttButterfly (poly : Ptr) : SolanaM Unit := do
-  let rec stage (fuel : Nat) (half : UInt64) : SolanaM Unit :=
-    match fuel with
-    | 0 => SolanaM.pure ()
-    | f + 1 => do
-      if half == 0 then SolanaM.pure ()
-      else do
-        let m := half * 2
-        let exp := 512 / m
-        -- Compute wBase = omega^exp mod q via repeated squaring
-        -- omega = psi^2 = 3400
-        let rec computeW (fuel2 : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
-          match fuel2 with
-          | 0 => SolanaM.pure acc
-          | g + 1 =>
-            if e == 0 then SolanaM.pure acc
-            else do
-              let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
-              computeW g ((base * base) % qVal) (e / 2) acc'
-        let wBase ← computeW 20 3400 exp 1
-        let rec groups (fuel3 : Nat) (start : UInt64) : SolanaM Unit :=
-          match fuel3 with
-          | 0 => SolanaM.pure ()
-          | g + 1 => do
-            if start >= 512 then SolanaM.pure ()
-            else do
-              let rec butterflies (fuel4 : Nat) (j w : UInt64) : SolanaM Unit :=
-                match fuel4 with
-                | 0 => SolanaM.pure ()
-                | h + 1 => do
-                  if j >= half then SolanaM.pure ()
-                  else do
-                    let u ← ldC poly (start + j)
-                    let v ← ldC poly (start + j + half)
-                    let vw := (v * w) % qVal
-                    svC poly (start + j) ((u + vw) % qVal)
-                    svC poly (start + j + half) ((u + qVal - vw) % qVal)
-                    butterflies h (j + 1) ((w * wBase) % qVal)
-              butterflies 512 0 1
-              groups g (start + m)
-        groups 512 0
-        stage f (half / 2)
-  stage 10 256
+/-! ### NTT forward and inverse transforms -/
 
-/-- Full NTT forward: psi-twist then butterfly. No extra stack. -/
-def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
-  psiTwistInPlace poly 512 1
-  nttButterfly poly
+/-- Compute psi^e mod q via repeated squaring. -/
+def psiPow (e : UInt64) : SolanaM UInt64 :=
+  let rec go (fuel : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
+    match fuel with
+    | 0 => SolanaM.pure acc
+    | f + 1 =>
+      if e == 0 then SolanaM.pure acc
+      else do
+        let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
+        go f ((base * base) % qVal) (e / 2) acc'
+  go 20 psiVal e 1
 
 /-- Compute psi_inv^e mod q via repeated squaring. -/
 def psiInvPow (e : UInt64) : SolanaM UInt64 :=
@@ -206,10 +168,56 @@ def psiInvPow (e : UInt64) : SolanaM UInt64 :=
         go f ((base * base) % qVal) (e / 2) acc'
   go 20 psiInvVal e 1
 
-/-- Inverse NTT butterfly: Gentleman-Sande DIF.
-    Matches JS nttInverse: 9 layers, m=512,256,...,2.
-    Twiddle = psi_inv^(k * omegaStep) where omegaStep = 1024/m.
+/-- NTT forward butterfly: Cooley-Tukey DIT matching JS nttForward.
+    9 layers: m = 2, 4, 8, ..., 512 (halfM = 1, 2, 4, ..., 256).
+    Twiddle = psi^(k * omegaStep) where omegaStep = 1024/m.
     When wIdx >= 512, negate (psi^512 = -1 mod q). -/
+def nttForwardButterfly (poly : Ptr) : SolanaM Unit := do
+  -- 9 layers: m doubles from 2 to 512
+  let rec stage (fuel : Nat) (halfM : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if halfM > 256 then SolanaM.pure ()
+      else do
+        let m := halfM * 2
+        let omegaStep := 1024 / m
+        let rec groups (fuel2 : Nat) (j : UInt64) : SolanaM Unit :=
+          match fuel2 with
+          | 0 => SolanaM.pure ()
+          | g + 1 => do
+            if j >= 512 then SolanaM.pure ()
+            else do
+              let rec butterflies (fuel3 : Nat) (k : UInt64) : SolanaM Unit :=
+                match fuel3 with
+                | 0 => SolanaM.pure ()
+                | h + 1 => do
+                  if k >= halfM then SolanaM.pure ()
+                  else do
+                    let wIdx := (k * omegaStep) % 1024
+                    let w ← if wIdx < 512 then psiPow wIdx
+                             else do let p ← psiPow (wIdx - 512); SolanaM.pure (qVal - p)
+                    let u ← ldC poly (j + k)
+                    let v ← ldC poly (j + k + halfM)
+                    let vw := (v * w) % qVal
+                    svC poly (j + k) ((u + vw) % qVal)
+                    svC poly (j + k + halfM) ((u + qVal - vw) % qVal)
+                    butterflies h (k + 1)
+              butterflies 512 0
+              groups g (j + m)
+        groups 512 0
+        stage f (halfM * 2)
+  stage 10 1
+
+/-- Full NTT forward: psi-twist then CT DIT butterfly. -/
+def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
+  psiTwistInPlace poly 512 1
+  nttForwardButterfly poly
+
+/-- NTT inverse butterfly: Gentleman-Sande DIF matching JS nttInverse.
+    9 layers: m = 512, 256, ..., 2.
+    Twiddle = psi_inv^(k * omegaStep) where omegaStep = 1024/m.
+    When wIdx >= 512, negate. -/
 def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
   let rec stage (fuel : Nat) (m : UInt64) : SolanaM Unit :=
     match fuel with
@@ -232,11 +240,8 @@ def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
                   if k >= halfM then SolanaM.pure ()
                   else do
                     let wIdx := (k * omegaStep) % 1024
-                    let w ← if wIdx < 512 then
-                      psiInvPow wIdx
-                    else do
-                      let p ← psiInvPow (wIdx - 512)
-                      SolanaM.pure (qVal - p)
+                    let w ← if wIdx < 512 then psiInvPow wIdx
+                             else do let p ← psiInvPow (wIdx - 512); SolanaM.pure (qVal - p)
                     let u ← ldC poly (j + k)
                     let v ← ldC poly (j + k + halfM)
                     svC poly (j + k) ((u + v) % qVal)
@@ -257,15 +262,11 @@ def scaleAndInvTwist (poly : Ptr) : Nat → UInt64 → SolanaM Unit
     svC poly i ((a * ((nInvVal * acc) % qVal)) % qVal)
     scaleAndInvTwist poly n ((acc * psiInvVal) % qVal)
 
-/-- Full inverse NTT matching JS nttInverse: GS butterfly, scale, inv-twist. -/
+/-- Full inverse NTT: GS DIF butterfly, then scale + inv-twist. -/
 def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
   nttInvButterfly poly
   scaleAndInvTwist poly 512 1
 
-
-/-! ### NTT-domain operations -/
-
-/-- Pointwise multiply mod q (NTT domain). -/
 def pointwiseMul (a b result : Ptr) : Nat → SolanaM Unit
   | 0 => SolanaM.pure ()
   | n + 1 => do
@@ -296,41 +297,67 @@ def sqNorm (p : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
 
 /-! ### Full on-chain Falcon-512 verification -/
 
-/-- Verify a Falcon-512 signature on-chain.
-    hNtt: prepared public key in NTT form (512 x u16, 1024 bytes, on-chain)
-    s1Ntt: signature s1 in NTT form (512 x u16, 1024 bytes, in IX data)
+/-! ### Schoolbook negacyclic multiply -/
+
+/-- Schoolbook multiply: result[k] += a[i] * b[j] mod q mod (x^n+1).
+    For i+j < n: result[i+j] += a[i]*b[j]
+    For i+j >= n: result[i+j-n] -= a[i]*b[j] (negacyclic wrap) -/
+def schoolbookMul (a b result : Ptr) : SolanaM Unit := do
+  -- Zero the result buffer first
+  memset result 0 1024
+  -- Outer loop over a[i]
+  let rec outerLoop (fuelI : Nat) : SolanaM Unit :=
+    match fuelI with
+    | 0 => SolanaM.pure ()
+    | fi + 1 => do
+      let i := (511 - fi).toUInt64
+      let ai ← ldC a i
+      if ai != 0 then do
+        -- Inner loop over b[j]
+        let rec innerLoop (fuelJ : Nat) : SolanaM Unit :=
+          match fuelJ with
+          | 0 => SolanaM.pure ()
+          | fj + 1 => do
+            let j := (511 - fj).toUInt64
+            let bj ← ldC b j
+            if bj != 0 then do
+              let prod := (ai * bj) % qVal
+              let idx := i + j
+              if idx < 512 then do
+                let cur ← ldC result idx
+                svC result idx ((cur + prod) % qVal)
+              else do
+                let wrapIdx := idx - 512
+                let cur ← ldC result wrapIdx
+                svC result wrapIdx ((cur + qVal - prod) % qVal)
+            innerLoop fj
+        innerLoop 512
+      outerLoop fi
+  outerLoop 512
+
+/-- Verify a Falcon-512 signature on-chain using schoolbook multiply.
+    h: public key polynomial (512 x u16, 1024 bytes, coefficient domain)
+    s1: signature polynomial (512 x u16, 1024 bytes, coefficient domain)
     saltPtr: 40-byte salt
     msgPtr: message bytes
     msgLen: message length (must be < 96 for single-block SHAKE-256) -/
-def falconVerifyNtt (hNtt s1Ntt saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
+def falconVerifyNtt (h s1 saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
   -- Allocate buffers
   let st ← stackAlloc 200
   let cBuf ← stackAlloc 40
   let bBuf ← stackAlloc 200
   let cPoly ← stackAlloc 1024    -- hashToPoint output (coefficient domain)
-  let s1hPoly ← stackAlloc 1024  -- s1*h product, starts NTT, inverted to coeff
-  let s1Coeff ← stackAlloc 1024  -- copy of s1, inverted to coefficient domain
+  let s1hPoly ← stackAlloc 1024  -- s1*h product (coefficient domain)
   memset cPoly 0 1024
-  memset s1hPoly 0 1024
-  memset s1Coeff 0 1024
-  -- hashToPoint (produces coefficients in standard domain)
+  -- hashToPoint (produces coefficients in coefficient domain)
   hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
-  -- s1h_ntt = s1_ntt * h_ntt pointwise mod q (NTT domain)
-  pointwiseMul s1Ntt hNtt s1hPoly 512
-  -- Inverse NTT s1h back to coefficient domain
-  nttInverseSvm s1hPoly
-  -- s0 = c - s1h (both in coefficient domain now)
-  -- Reuse st buffer (200 bytes, no longer needed) -- not big enough for 1024
-  -- Actually polySub writes to a result buffer. We can reuse cBuf+bBuf area
-  -- but they're only 240 bytes combined. We need 1024.
-  -- Instead, subtract in-place into cPoly: s0 = c - s1h, store in cPoly
+  -- s1h = s1 * h (schoolbook negacyclic multiply, coefficient domain)
+  schoolbookMul s1 h s1hPoly
+  -- s0 = c - s1h (both in coefficient domain)
   polySub cPoly s1hPoly cPoly 512
-  -- Copy s1Ntt to s1Coeff and inverse NTT to get coefficient domain s1
-  memcpy s1Coeff s1Ntt 1024
-  nttInverseSvm s1Coeff
-  -- Norm check in coefficient domain with original betaSq
-  let n0 ← sqNorm cPoly 0 512     -- ||s0||^2
-  let n1 ← sqNorm s1Coeff 0 512   -- ||s1||^2
+  -- Norm check: ||s0||^2 + ||s1||^2 <= beta^2
+  let n0 ← sqNorm cPoly 0 512
+  let n1 ← sqNorm s1 0 512
   SolanaM.pure (n0 + n1 <= betaSq)
 
 end LeanPqc.Falcon.SvmVerify
