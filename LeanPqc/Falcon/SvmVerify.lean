@@ -217,7 +217,7 @@ def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
             else do
               let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
               computeW g ((base * base) % qVal) (e / 2) acc'
-        let wBase ← computeW 20 9523 exp 1
+        let wBase ← computeW 20 2859 exp 1
         let rec groups (fuel3 : Nat) (start : UInt64) : SolanaM Unit :=
           match fuel3 with
           | 0 => SolanaM.pure ()
