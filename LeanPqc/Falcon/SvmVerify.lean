@@ -20,8 +20,12 @@ open LeanPqc.Hash.KeccakSvm
 namespace LeanPqc.Falcon.SvmVerify
 
 def qVal : UInt64 := 12289
-def betaSq : UInt64 := 34034726
+-- NTT-domain norm bound: 512 * 34034726 (coefficient-domain beta^2)
+-- NTT is a unitary transform scaled by sqrt(N), so ||x_ntt||^2 = N * ||x||^2
+def betaSqNtt : UInt64 := 17425779712
 def rejectBound : UInt64 := 61445
+-- PSI = 10302 (512th root of unity mod q for negacyclic NTT)
+def psiVal : UInt64 := 10302
 
 /-! ### Coefficient access (u16 in byte buffer) -/
 
@@ -125,6 +129,70 @@ def hashToPointSvm (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) (msgLen : UInt64)
           sample f (pos + 2) count
   sample 8192 0 0
 
+/-! ### NTT forward transform (no extra stack buffer) -/
+
+/-- Psi-twist: multiply poly[i] by psi^i mod q, in-place.
+    Uses running accumulator instead of precomputed table. -/
+def psiTwistInPlace (poly : Ptr) : Nat → UInt64 → SolanaM Unit
+  | 0, _ => SolanaM.pure ()
+  | n + 1, acc => do
+    let i := (511 - n).toUInt64
+    let a ← ldC poly i
+    svC poly i ((a * acc) % qVal)
+    psiTwistInPlace poly n ((acc * psiVal) % qVal)
+
+/-- NTT butterfly: decimation-in-time, iterative.
+    Standard Cooley-Tukey with omega = psi^2 mod q = 3400.
+    9 stages for N=512. No extra buffers needed. -/
+def nttButterfly (poly : Ptr) : SolanaM Unit := do
+  let rec stage (fuel : Nat) (half : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if half == 0 then SolanaM.pure ()
+      else do
+        let m := half * 2
+        let exp := 512 / m
+        -- Compute wBase = omega^exp mod q via repeated squaring
+        -- omega = psi^2 = 3400
+        let rec computeW (fuel2 : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
+          match fuel2 with
+          | 0 => SolanaM.pure acc
+          | g + 1 =>
+            if e == 0 then SolanaM.pure acc
+            else do
+              let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
+              computeW g ((base * base) % qVal) (e / 2) acc'
+        let wBase ← computeW 20 3400 exp 1
+        let rec groups (fuel3 : Nat) (start : UInt64) : SolanaM Unit :=
+          match fuel3 with
+          | 0 => SolanaM.pure ()
+          | g + 1 => do
+            if start >= 512 then SolanaM.pure ()
+            else do
+              let rec butterflies (fuel4 : Nat) (j w : UInt64) : SolanaM Unit :=
+                match fuel4 with
+                | 0 => SolanaM.pure ()
+                | h + 1 => do
+                  if j >= half then SolanaM.pure ()
+                  else do
+                    let u ← ldC poly (start + j)
+                    let v ← ldC poly (start + j + half)
+                    let vw := (v * w) % qVal
+                    svC poly (start + j) ((u + vw) % qVal)
+                    svC poly (start + j + half) ((u + qVal - vw) % qVal)
+                    butterflies h (j + 1) ((w * wBase) % qVal)
+              butterflies 512 0 1
+              groups g (start + m)
+        groups 512 0
+        stage f (half / 2)
+  stage 10 256
+
+/-- Full NTT forward: psi-twist then butterfly. No extra stack. -/
+def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
+  psiTwistInPlace poly 512 1
+  nttButterfly poly
+
 /-! ### NTT-domain operations -/
 
 /-- Pointwise multiply mod q (NTT domain). -/
@@ -175,15 +243,17 @@ def falconVerifyNtt (hNtt s1Ntt saltPtr msgPtr : Ptr) (msgLen : UInt64) : Solana
   memset cPoly 0 1024
   memset s1hPoly 0 1024
   memset s0Poly 0 1024
-  -- hashToPoint
+  -- hashToPoint (produces coefficients in standard domain)
   hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
-  -- s1h = s1_ntt * h_ntt pointwise mod q
+  -- Transform c to NTT domain so all operations are in the same domain
+  nttForwardSvm cPoly
+  -- s1h = s1_ntt * h_ntt pointwise mod q (NTT domain)
   pointwiseMul s1Ntt hNtt s1hPoly 512
-  -- s0 = c - s1h mod q
+  -- s0_ntt = c_ntt - s1h_ntt mod q (both NTT domain now)
   polySub cPoly s1hPoly s0Poly 512
-  -- norm check
+  -- norm check (NTT domain: ||x_ntt||^2 = N * ||x||^2, so use scaled bound)
   let n0 ← sqNorm s0Poly 0 512
   let n1 ← sqNorm s1Ntt 0 512
-  SolanaM.pure (n0 + n1 <= betaSq)
+  SolanaM.pure (n0 + n1 <= betaSqNtt)
 
 end LeanPqc.Falcon.SvmVerify
