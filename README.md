@@ -40,17 +40,18 @@ The registry stores Falcon-512 public keys on-chain in PDA accounts. Transaction
 
 Two Falcon signers in one v1 transaction with 2,700 bytes left for instructions.
 
-The registry program compiles to an 11,824-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation.
+The registry program compiles to a 12,104-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation. Verified on OtterSec/Solscan via [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify).
 
 The registry runs full Falcon-512 verification on-chain: SHAKE-256 hashToPoint (via stack-based keccak-f1600) + NTT-domain pointwise polynomial multiplication + norm bound check. No placeholders. The public key is stored in NTT form (prepared offchain) so verification does 512 pointwise muls instead of schoolbook O(n^2).
 
 **Accounts layout:**
 
 ```
-Registry PDA (1064 bytes):
-  [0..32]      authority ed25519 pubkey
-  [32..1056]   1024-byte prepared Falcon PK (NTT form, 512 x u16 LE)
-  [1056..1064] nonce (u64, anti-replay)
+Registry PDA (1068 bytes):
+  [0..4]       FALN magic (0x46414C4E)
+  [4..36]      authority ed25519 pubkey
+  [36..1060]   1024-byte prepared Falcon PK (NTT form, 512 x u16 LE)
+  [1060..1068] nonce (u64, anti-replay)
 ```
 
 **Instructions:**
@@ -58,14 +59,14 @@ Registry PDA (1064 bytes):
 - `0x01` Verify: full Falcon-512 verification (hashToPoint + pointwise mul + norm check), increment nonce, transfer
 - `0x02` WritePkChunk: write up to 512 bytes of prepared PK at an offset (call twice for full 1024-byte PK)
 
-WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on mainnet but not all devnet validators. On mainnet, register can be done in a single v1 transaction. On devnet, use InitRegistry + WritePkChunk x2. Mainnet testing is next.
+WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on mainnet but not all devnet validators. On mainnet, register can be done in a single v1 transaction. On devnet, use InitRegistry + WritePkChunk x2.
 
 ## On-chain programs
 
 | Program | Binary | Status |
 |---|---|---|
 | PqcVaultSha256 | 3,520 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 11,824 B | Certified. Full Falcon-512 verification. Mainnet (testing, not production): `C9b7EvCEDdbPUvB5yNvDR7Hb3ZWgW8sLHUb4gma1Nna6` |
+| FalconRegistry | 12,104 B | Certified. Full Falcon-512 verification. Verified on mainnet (testing, real signatures): [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) ([OtterSec](https://verify.osec.io/status/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp)) |
 | PqcVault | - | Keccak-256 gated vault. Uses lean-svm native sol_keccak256 ([PR #27](https://github.com/aeyakovenko/lean-svm/pull/27)). Ready to compile. |
 
 ## Theorems
@@ -122,6 +123,12 @@ All hash and signature primitives tested at `#eval` time. CI catches any FAIL.
 **Passing:** Keccak-256 (11 NIST vectors), SHA-256 (9 NIST vectors), SHAKE-256 (2 NIST vectors), Lamport round-trip, WOTS+ round-trip, Falcon-512 full e2e, Multisig 2-of-2, ML-DSA component tests, SPHINCS+ structural tests.
 
 **Not yet passing:** ML-DSA-65 full verification (needs NTT), SPHINCS+ full verification (needs reference vector test).
+
+## Verified builds
+
+Every on-chain program goes through [solana-verify](https://github.com/Ellipsis-Labs/solana-verify) with a deterministic Docker build. The on-chain binary hash matches the reproducible build output. OtterSec confirms it.
+
+Solana's verified build pipeline assumes Rust. lean-svm programs aren't Rust. [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify) bridges the gap with a `cargo-build-sbf` wrapper that intercepts the Rust build step and runs the Lean build instead. One Docker image, one config file, full solana-verify compatibility. Works for any lean-svm program.
 
 ## What's next
 
