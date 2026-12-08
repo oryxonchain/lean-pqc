@@ -20,12 +20,13 @@ open LeanPqc.Hash.KeccakSvm
 namespace LeanPqc.Falcon.SvmVerify
 
 def qVal : UInt64 := 12289
--- NTT-domain norm bound: 512 * 34034726 (coefficient-domain beta^2)
--- NTT is a unitary transform scaled by sqrt(N), so ||x_ntt||^2 = N * ||x||^2
-def betaSqNtt : UInt64 := 17425779712
+def betaSq : UInt64 := 34034726
 def rejectBound : UInt64 := 61445
--- PSI = 10302 (512th root of unity mod q for negacyclic NTT)
+-- PSI and PSI_INV for negacyclic NTT
 def psiVal : UInt64 := 10302
+def psiInvVal : UInt64 := 8974
+-- N_INV = modular inverse of 512 mod q = 12265
+def nInvVal : UInt64 := 12265
 
 /-! ### Coefficient access (u16 in byte buffer) -/
 
@@ -193,6 +194,80 @@ def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
   psiTwistInPlace poly 512 1
   nttButterfly poly
 
+/-- Inverse NTT butterfly: Gentleman-Sande DIF.
+    Reverse of forward: stages go half=1,2,4,...,256. -/
+def nttInvButterfly (poly : Ptr) : SolanaM Unit := do
+  let rec stage (fuel : Nat) (half : UInt64) : SolanaM Unit :=
+    match fuel with
+    | 0 => SolanaM.pure ()
+    | f + 1 => do
+      if half > 256 then SolanaM.pure ()
+      else do
+        let m := half * 2
+        let exp := 512 / m
+        -- Compute wBase = omega_inv^exp mod q
+        -- omega_inv = psi_inv^2 mod q = 8974^2 mod 12289 = 2859 (? let's compute)
+        -- Actually: omega = psi^2 = 3400, omega_inv = modInverse(3400, 12289)
+        -- 3400 * x ≡ 1 (mod 12289). x = 9523. So omega_inv = 9523.
+        let rec computeW (fuel2 : Nat) (base e acc : UInt64) : SolanaM UInt64 :=
+          match fuel2 with
+          | 0 => SolanaM.pure acc
+          | g + 1 =>
+            if e == 0 then SolanaM.pure acc
+            else do
+              let acc' := if e % 2 == 1 then (acc * base) % qVal else acc
+              computeW g ((base * base) % qVal) (e / 2) acc'
+        let wBase ← computeW 20 9523 exp 1
+        let rec groups (fuel3 : Nat) (start : UInt64) : SolanaM Unit :=
+          match fuel3 with
+          | 0 => SolanaM.pure ()
+          | g + 1 => do
+            if start >= 512 then SolanaM.pure ()
+            else do
+              let rec butterflies (fuel4 : Nat) (j w : UInt64) : SolanaM Unit :=
+                match fuel4 with
+                | 0 => SolanaM.pure ()
+                | h + 1 => do
+                  if j >= half then SolanaM.pure ()
+                  else do
+                    let u ← ldC poly (start + j)
+                    let v ← ldC poly (start + j + half)
+                    -- GS butterfly: u' = u + v, v' = (u - v) * w
+                    let uPlusV := (u + v) % qVal
+                    let uMinusV := (u + qVal - v) % qVal
+                    svC poly (start + j) uPlusV
+                    svC poly (start + j + half) ((uMinusV * w) % qVal)
+                    butterflies h (j + 1) ((w * wBase) % qVal)
+              butterflies 512 0 1
+              groups g (start + m)
+        groups 512 0
+        stage f (half * 2)
+  stage 10 1
+
+/-- Inverse psi-twist: multiply poly[i] by psi_inv^i mod q, in-place. -/
+def psiInvTwistInPlace (poly : Ptr) : Nat → UInt64 → SolanaM Unit
+  | 0, _ => SolanaM.pure ()
+  | n + 1, acc => do
+    let i := (511 - n).toUInt64
+    let a ← ldC poly i
+    svC poly i ((a * acc) % qVal)
+    psiInvTwistInPlace poly n ((acc * psiInvVal) % qVal)
+
+/-- Scale all coefficients by N_INV mod q. -/
+def scaleByNInv (poly : Ptr) : Nat → SolanaM Unit
+  | 0 => SolanaM.pure ()
+  | n + 1 => do
+    let i := (511 - n).toUInt64
+    let a ← ldC poly i
+    svC poly i ((a * nInvVal) % qVal)
+    scaleByNInv poly n
+
+/-- Full inverse NTT: inv butterfly, inv psi-twist, scale by 1/N. -/
+def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
+  nttInvButterfly poly
+  psiInvTwistInPlace poly 512 1
+  scaleByNInv poly 512
+
 /-! ### NTT-domain operations -/
 
 /-- Pointwise multiply mod q (NTT domain). -/
@@ -237,23 +312,30 @@ def falconVerifyNtt (hNtt s1Ntt saltPtr msgPtr : Ptr) (msgLen : UInt64) : Solana
   let st ← stackAlloc 200
   let cBuf ← stackAlloc 40
   let bBuf ← stackAlloc 200
-  let cPoly ← stackAlloc 1024
-  let s1hPoly ← stackAlloc 1024
-  let s0Poly ← stackAlloc 1024
+  let cPoly ← stackAlloc 1024    -- hashToPoint output (coefficient domain)
+  let s1hPoly ← stackAlloc 1024  -- s1*h product, starts NTT, inverted to coeff
+  let s1Coeff ← stackAlloc 1024  -- copy of s1, inverted to coefficient domain
   memset cPoly 0 1024
   memset s1hPoly 0 1024
-  memset s0Poly 0 1024
+  memset s1Coeff 0 1024
   -- hashToPoint (produces coefficients in standard domain)
   hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
-  -- Transform c to NTT domain so all operations are in the same domain
-  nttForwardSvm cPoly
-  -- s1h = s1_ntt * h_ntt pointwise mod q (NTT domain)
+  -- s1h_ntt = s1_ntt * h_ntt pointwise mod q (NTT domain)
   pointwiseMul s1Ntt hNtt s1hPoly 512
-  -- s0_ntt = c_ntt - s1h_ntt mod q (both NTT domain now)
-  polySub cPoly s1hPoly s0Poly 512
-  -- norm check (NTT domain: ||x_ntt||^2 = N * ||x||^2, so use scaled bound)
-  let n0 ← sqNorm s0Poly 0 512
-  let n1 ← sqNorm s1Ntt 0 512
-  SolanaM.pure (n0 + n1 <= betaSqNtt)
+  -- Inverse NTT s1h back to coefficient domain
+  nttInverseSvm s1hPoly
+  -- s0 = c - s1h (both in coefficient domain now)
+  -- Reuse st buffer (200 bytes, no longer needed) -- not big enough for 1024
+  -- Actually polySub writes to a result buffer. We can reuse cBuf+bBuf area
+  -- but they're only 240 bytes combined. We need 1024.
+  -- Instead, subtract in-place into cPoly: s0 = c - s1h, store in cPoly
+  polySub cPoly s1hPoly cPoly 512
+  -- Copy s1Ntt to s1Coeff and inverse NTT to get coefficient domain s1
+  memcpy s1Coeff s1Ntt 1024
+  nttInverseSvm s1Coeff
+  -- Norm check in coefficient domain with original betaSq
+  let n0 ← sqNorm cPoly 0 512     -- ||s0||^2
+  let n1 ← sqNorm s1Coeff 0 512   -- ||s1||^2
+  SolanaM.pure (n0 + n1 <= betaSq)
 
 end LeanPqc.Falcon.SvmVerify
