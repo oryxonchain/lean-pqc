@@ -1,0 +1,7 @@
+[build]
+lean_version = "v4.36.0"
+lean_project = "."
+module = "PqcExamples.FalconRegistry"
+entrypoint = "PqcExamples.FalconRegistry.entrypoint"
+output_name = "falcon_registry"
+certify = true

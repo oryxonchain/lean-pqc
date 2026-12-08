@@ -5,7 +5,7 @@ defaultTargets = ["LeanPqc", "PqcExamples"]
 [[require]]
 name = "lean-svm"
 git = "https://github.com/aeyakovenko/lean-svm.git"
-rev = "main"
+rev = "0bf03527d7fb8c0872b9dfb488f173766e93a1d6"
 
 [[lean_lib]]
 name = "LeanPqc"
