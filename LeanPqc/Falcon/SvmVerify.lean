@@ -2,15 +2,21 @@
   LeanPqc.Falcon.SvmVerify
   Stack-based Falcon-512 on-chain verification for lean-svm.
 
-  Pipeline:
-    1. checkCoeffsLtQ(s1Coeff): reject non-canonical s1 coefficients (>= q)
-    2. hashToPointSvm: multi-block SHAKE-256 rejection sampling -> c (fail-closed)
-    3. sqNorm(s1Coeff): compute ||s1||^2 directly from coefficient form
-    4. fwdNTT(s1) -> s1_ntt (CT butterfly, branch-subtract mod q)
-    5. s1h_ntt = s1_ntt * h_ntt_scaled (pointwise; prepared PK pre-folds N_inv)
-    6. invNTT_unscaled(s1h_ntt) -> s1h (GS butterfly, no separate 1/N loop)
-    7. subSqNorm(c, s1h): fused s0 = c - s1h and ||s0||^2 accumulation
-    8. check ||s0||^2 + ||s1||^2 <= beta^2
+  Optimized sBPF v3 pipeline:
+    1. Fused s1 pass (64 x 4 = 256 pairs):
+       checkCoeffsLtQ(s1Coeff) + ||s1||^2 + forward NTT level len=256 (z=10810) -> workPoly.
+       Eliminates separate checkCoeffsLtQ, sqNorm, sol_memcpy_, and NTT level 0.
+    2. hashToPointSvm144: word-aligned 144-byte SHAKE-256 absorb (zero byte loop,
+       zero sol_memset_ syscall) + register-clean rejection sampling -> cPoly (fail-closed).
+    3. Forward NTT levels len=128..1:
+       - Compile-time constant twiddles for len=128, 64
+       - 4x-packed UInt64 twiddle lookups (zetaPack4) across 4-group batches for len=32..1
+       - Unrolled x4 pointer-stepped CT butterflies using 1-CU sBPF mod64
+       - Zero-inner-loop specialized passes for len=2 and len=1
+    4. Unrolled x4 pointer-stepped pointwiseMul: workPoly *= hNttScaled (pre-folded N_inv)
+    5. Unscaled inverse NTT levels len=1..128 (zero-inner-loop len=1,2 + invZetaPack4 + x4 GS)
+    6. Fused final inverse NTT level len=256 (z=1479) + s0 = c - s1h + ||s0||^2 accumulation
+    7. Final norm check: n0 <= betaSq && n0 + n1 <= betaSq
 -/
 import LeanSVM
 import LeanPqc.Hash.KeccakSvm
@@ -27,265 +33,429 @@ def betaSq : UInt64 := 34034726
 def rejectBound : UInt64 := 61445
 def nInvVal : UInt64 := 12265
 def maxMsgLen : UInt64 := 1024
+def badNormSentinel : UInt64 := 0xFFFFFFFFFFFFFFFF
 
-/-! ### Coefficient access & modular helpers -/
+/-! ### Termination helper for UInt64 countdown loops -/
 
-@[inline] def ldC (p : Ptr) (i : UInt64) : SolanaM UInt64 := do
-  let v ← loadU16 p (i * 2)
-  SolanaM.pure v.toUInt64
+private theorem u64_sub_one_lt {x : UInt64} (h : (x == 0) = false) : (x - 1).toNat < x.toNat := by
+  have hx : x.toNat ≠ 0 := by
+    intro h0
+    have : x = 0 := UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (by simpa using h0))
+    simp [this] at h
+  have hle : (1 : UInt64) ≤ x := by
+    change 1 ≤ x.toNat
+    omega
+  rw [UInt64.toNat_sub_of_le _ _ hle]
+  change x.toNat - 1 < x.toNat
+  omega
 
-@[inline] def svC (p : Ptr) (i : UInt64) (v : UInt64) : SolanaM Unit := do
-  storeU16 p (i * 2) v.toUInt16
+/-! ### Inline single-butterfly & centered-square primitives -/
 
-@[inline] def addModQ (a b : UInt64) : UInt64 :=
-  let s := a + b
-  if s >= qVal then s - qVal else s
+@[inline] def centerSq (v : UInt64) : UInt64 :=
+  let c := if v > 6144 then v - qVal else v
+  c * c
 
-@[inline] def subModQ (a b : UInt64) : UInt64 :=
-  if a >= b then a - b else a + qVal - b
+/-- Single CT forward butterfly at byte offset `off` from `pA` and `pB` with twiddle `z`.
+    Uses 1-CU sBPF `mod64` so VRange proves `< 12289 <= 65535` (no extra `& 0xFFFF`). -/
+@[inline] def fwdBflyAt (pA pB : Ptr) (off z : UInt64) : SolanaM Unit := do
+  let a ← loadU16 pA off
+  let b ← loadU16 pB off
+  let au := a.toUInt64
+  let t := (b.toUInt64 * z) % qVal
+  storeU16 pA off ((au + t) % qVal).toUInt16
+  storeU16 pB off ((au + qVal - t) % qVal).toUInt16
 
-/-- Verify all 512 u16 LE coefficients at `p` are strictly less than q = 12289.
-    Prevents signature/public-key malleability from non-canonical encodings. -/
-def checkCoeffsLtQ (p : Ptr) : Nat → SolanaM Bool
-  | 0 => SolanaM.pure true
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let v ← ldC p i
-    if v >= qVal then SolanaM.pure false
-    else checkCoeffsLtQ p n
-
-/-! ### Multi-block SHAKE-256 absorb (FIPS 202) -/
-
-/-- Absorb 40-byte salt into zeroed Keccak state using 5 u64 lane writes,
-    then absorb arbitrary `msgLen` (<= maxMsgLen) message bytes across
-    136-byte rate blocks, apply FIPS 202 0x1F..0x80 padding, and permute. -/
-def absorbShake256 (st cBuf bBuf saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
-  if msgLen > maxMsgLen then
-    SolanaM.pure false
-  else do
-    memset st 0 200
-    -- Salt is 40 bytes = 5 full little-endian u64 lanes (offsets 0..39)
-    let w0 ← loadU64 saltPtr 0;  storeU64 st 0  w0
-    let w1 ← loadU64 saltPtr 8;  storeU64 st 8  w1
-    let w2 ← loadU64 saltPtr 16; storeU64 st 16 w2
-    let w3 ← loadU64 saltPtr 24; storeU64 st 24 w3
-    let w4 ← loadU64 saltPtr 32; storeU64 st 32 w4
-    let rec absorbMsg (fuel : Nat) (i pos : UInt64) : SolanaM UInt64 :=
-      match fuel with
-      | 0 => SolanaM.pure pos
-      | f + 1 =>
-        if i >= msgLen then SolanaM.pure pos
-        else do
-          let byte ← loadU8 msgPtr i
-          let laneIdx := pos / 8
-          let byteInLane := pos % 8
-          let lane ← loadU64 st (laneIdx * 8)
-          let mask := byte.toUInt64 <<< (byteInLane * 8)
-          storeU64 st (laneIdx * 8) (lane ^^^ mask)
-          let nextPos := pos + 1
-          if nextPos == 136 then do
-            keccakF1600 st cBuf bBuf
-            absorbMsg f (i + 1) 0
-          else
-            absorbMsg f (i + 1) nextPos
-    let finalPos ← absorbMsg 1024 0 40
-    -- FIPS 202 SHAKE-256 padding: 0x1F at finalPos, 0x80 at byte 135
-    -- (collapses to 0x1F XOR 0x80 = 0x9F when finalPos == 135)
-    let padLane := finalPos / 8
-    let padByte := finalPos % 8
-    let lane1 ← loadU64 st (padLane * 8)
-    storeU64 st (padLane * 8) (lane1 ^^^ ((0x1F : UInt64) <<< (padByte * 8)))
-    let lane2 ← loadU64 st 128  -- lane 16 = bytes 128..135
-    storeU64 st 128 (lane2 ^^^ ((0x80 : UInt64) <<< 56))
-    keccakF1600 st cBuf bBuf
-    SolanaM.pure true
-
-/-- Read a big-endian uint16 from Keccak state at even byte offset `byteOff`.
-    Uses native loadU16 + byte swap instead of two u64 loads. -/
-@[inline] def readU16BE (st : Ptr) (byteOff : UInt64) : SolanaM UInt64 := do
-  let v ← loadU16 st byteOff
+/-- Single GS inverse butterfly at byte offset `off` from `pA` and `pB` with twiddle `z`. -/
+@[inline] def invBflyAt (pA pB : Ptr) (off z : UInt64) : SolanaM Unit := do
+  let u ← loadU16 pA off
+  let v ← loadU16 pB off
+  let uu := u.toUInt64
   let vu := v.toUInt64
-  SolanaM.pure (((vu &&& 0xFF) <<< 8) ||| (vu >>> 8))
+  storeU16 pA off ((uu + vu) % qVal).toUInt16
+  storeU16 pB off (((uu + qVal - vu) * z) % qVal).toUInt16
 
-/-- Sample 512 coefficients in Z_q via SHAKE-256 rejection sampling (bound = 5*q).
-    Fail-closed: returns false if message exceeds maxMsgLen or sampling fuel runs out. -/
-def hashToPointSvm (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
-  let absOk ← absorbShake256 st cBuf bBuf saltPtr msgPtr msgLen
-  if !absOk then SolanaM.pure false
-  else
-    let rec sample (fuel : Nat) (pos count : UInt64) : SolanaM Bool :=
-      match fuel with
-      | 0 => SolanaM.pure (count >= 512)
-      | f + 1 =>
-        if count >= 512 then SolanaM.pure true
-        else if pos + 1 >= 136 then do
-          keccakF1600 st cBuf bBuf
-          sample f 0 count
+/-! ### Canonical coefficient check (unrolled x4, pointer-stepped) -/
+
+def checkCoeffsLtQ4 (p : Ptr) (rem4 : UInt64) : SolanaM Bool :=
+  if h : rem4 == 0 then SolanaM.pure true
+  else do
+    let v0 ← loadU16 p 0
+    let v1 ← loadU16 p 2
+    let v2 ← loadU16 p 4
+    let v3 ← loadU16 p 6
+    if v0.toUInt64 >= qVal || v1.toUInt64 >= qVal || v2.toUInt64 >= qVal || v3.toUInt64 >= qVal then
+      SolanaM.pure false
+    else
+      checkCoeffsLtQ4 (p + 8) (rem4 - 1)
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Verify all 512 u16 LE coefficients at `p` are strictly less than q = 12289. -/
+@[inline] def checkCoeffsLtQ (p : Ptr) (_n : Nat := 512) : SolanaM Bool :=
+  checkCoeffsLtQ4 p 128
+
+/-! ### Word-aligned SHAKE-256 (144-byte domain-separated message) & rejection sampling -/
+
+@[inline] private def xorLane (st : Ptr) (stOff : UInt64) (src : Ptr) (srcOff : UInt64) : SolanaM Unit := do
+  let cur ← loadU64 st stOff
+  let w ← loadU64 src srcOff
+  storeU64 st stOff (cur ^^^ w)
+
+/-- Absorb 40-byte salt + 144-byte message into Keccak state using aligned u64 lane writes.
+    Block 0 (136 B): salt[0..39] (lanes 0..4) || msg[0..95] (lanes 5..16), capacity lanes 17..24 = 0.
+    Block 1 (48 B):  msg[96..143] (lanes 0..5), FIPS 202 SHAKE padding 0x1F at byte 48 (lane 6)
+                     and 0x80 at byte 135 (lane 16 MSB). -/
+def absorbShake256_144 (st cBuf bBuf saltPtr msgPtr : Ptr) : SolanaM Unit := do
+  -- Block 0: salt (5 lanes) + first 96 bytes of msg (12 lanes) + zero capacity (8 lanes)
+  let w0  ← loadU64 saltPtr 0;  storeU64 st 0   w0
+  let w1  ← loadU64 saltPtr 8;  storeU64 st 8   w1
+  let w2  ← loadU64 saltPtr 16; storeU64 st 16  w2
+  let w3  ← loadU64 saltPtr 24; storeU64 st 24  w3
+  let w4  ← loadU64 saltPtr 32; storeU64 st 32  w4
+  let m0  ← loadU64 msgPtr 0;   storeU64 st 40  m0
+  let m1  ← loadU64 msgPtr 8;   storeU64 st 48  m1
+  let m2  ← loadU64 msgPtr 16;  storeU64 st 56  m2
+  let m3  ← loadU64 msgPtr 24;  storeU64 st 64  m3
+  let m4  ← loadU64 msgPtr 32;  storeU64 st 72  m4
+  let m5  ← loadU64 msgPtr 40;  storeU64 st 80  m5
+  let m6  ← loadU64 msgPtr 48;  storeU64 st 88  m6
+  let m7  ← loadU64 msgPtr 56;  storeU64 st 96  m7
+  let m8  ← loadU64 msgPtr 64;  storeU64 st 104 m8
+  let m9  ← loadU64 msgPtr 72;  storeU64 st 112 m9
+  let m10 ← loadU64 msgPtr 80;  storeU64 st 120 m10
+  let m11 ← loadU64 msgPtr 88;  storeU64 st 128 m11
+  storeU64 st 136 0; storeU64 st 144 0; storeU64 st 152 0; storeU64 st 160 0
+  storeU64 st 168 0; storeU64 st 176 0; storeU64 st 184 0; storeU64 st 192 0
+  keccakF1600 st cBuf bBuf
+  -- Block 1: remaining 48 bytes of msg (6 lanes) + FIPS 202 0x1F..0x80 padding
+  xorLane st 0  msgPtr 96
+  xorLane st 8  msgPtr 104
+  xorLane st 16 msgPtr 112
+  xorLane st 24 msgPtr 120
+  xorLane st 32 msgPtr 128
+  xorLane st 40 msgPtr 136
+  let l6 ← loadU64 st 48
+  storeU64 st 48 (l6 ^^^ 0x1F)
+  let l16 ← loadU64 st 128
+  storeU64 st 128 (l16 ^^^ 0x8000000000000000)
+  keccakF1600 st cBuf bBuf
+
+/-- Sample up to `rem` big-endian u16 values from one 136-byte SHAKE-256 rate block into `outPtr..outEnd`.
+    4 register arguments -> zero stack spills. -/
+def sampleRateBlock (srcPtr outPtr outEnd : Ptr) (rem : UInt64) : SolanaM Ptr :=
+  if h : rem == 0 then SolanaM.pure outPtr
+  else if outPtr >= outEnd then SolanaM.pure outPtr
+  else do
+    let v ← loadU16 srcPtr 0
+    let vu := v.toUInt64
+    let t := ((vu &&& 0xFF) <<< 8) ||| (vu >>> 8)
+    if t < rejectBound then do
+      storeU16 outPtr 0 (t % qVal).toUInt16
+      sampleRateBlock (srcPtr + 2) (outPtr + 2) outEnd (rem - 1)
+    else
+      sampleRateBlock (srcPtr + 2) outPtr outEnd (rem - 1)
+termination_by rem.toNat
+decreasing_by all_goals exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Squeeze rate blocks until all 512 coefficients are sampled (fail-closed if `remBlocks` exhausted). -/
+def sampleBlocks (st cBuf bBuf outPtr outEnd : Ptr) (remBlocks : UInt64) : SolanaM Bool :=
+  if h : remBlocks == 0 then SolanaM.pure (outPtr >= outEnd)
+  else do
+    let nextOut ← sampleRateBlock st outPtr outEnd 68
+    if nextOut >= outEnd then SolanaM.pure true
+    else do
+      keccakF1600 st cBuf bBuf
+      sampleBlocks st cBuf bBuf nextOut outEnd (remBlocks - 1)
+termination_by remBlocks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- SHAKE-256 hash-to-point for a fixed 144-byte message (FalconRegistry domain-separated message). -/
+def hashToPointSvm144 (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) : SolanaM Bool := do
+  absorbShake256_144 st cBuf bBuf saltPtr msgPtr
+  sampleBlocks st cBuf bBuf outPoly (outPoly + 1024) 64
+
+/-! ### Unrolled x4 NTT kernels (pointer-stepped, 4-group packed twiddle lookups) -/
+
+/-- Unrolled x4 forward CT butterfly inner loop (`rem4 = len / 4`). 4 reg args -> 0 spills. -/
+def fwdButterflies4 (pA pB : Ptr) (z rem4 : UInt64) : SolanaM Unit :=
+  if h : rem4 == 0 then SolanaM.pure ()
+  else do
+    fwdBflyAt pA pB 0 z
+    fwdBflyAt pA pB 2 z
+    fwdBflyAt pA pB 4 z
+    fwdBflyAt pA pB 6 z
+    fwdButterflies4 (pA + 8) (pB + 8) z (rem4 - 1)
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- 4-group batched outer loop for forward NTT levels len = 32, 16, 8, 4.
+    Fetches 4 consecutive twiddle factors per `zetaPack4` call. -/
+def fwdOuterPack4 (p : Ptr) (halfBytes packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := zetaPack4 packIdx
+    let rem4 := halfBytes >>> 3
+    let step := halfBytes <<< 1
+    fwdButterflies4 p (p + halfBytes) (pack &&& 0xFFFF) rem4
+    let p1 := p + step
+    fwdButterflies4 p1 (p1 + halfBytes) ((pack >>> 16) &&& 0xFFFF) rem4
+    let p2 := p1 + step
+    fwdButterflies4 p2 (p2 + halfBytes) ((pack >>> 32) &&& 0xFFFF) rem4
+    let p3 := p2 + step
+    fwdButterflies4 p3 (p3 + halfBytes) (pack >>> 48) rem4
+    fwdOuterPack4 (p3 + step) halfBytes (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Specialized zero-inner-loop forward NTT level len = 2 (32 packed calls x 4 groups x 2 butterflies). -/
+def fwdLevel2Pack4 (p : Ptr) (packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := zetaPack4 packIdx
+    let z0 := pack &&& 0xFFFF
+    fwdBflyAt p (p + 4) 0 z0
+    fwdBflyAt p (p + 4) 2 z0
+    let z1 := (pack >>> 16) &&& 0xFFFF
+    fwdBflyAt p (p + 4) 8 z1
+    fwdBflyAt p (p + 4) 10 z1
+    let z2 := (pack >>> 32) &&& 0xFFFF
+    fwdBflyAt p (p + 4) 16 z2
+    fwdBflyAt p (p + 4) 18 z2
+    let z3 := pack >>> 48
+    fwdBflyAt p (p + 4) 24 z3
+    fwdBflyAt p (p + 4) 26 z3
+    fwdLevel2Pack4 (p + 32) (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Specialized zero-inner-loop forward NTT level len = 1 (64 packed calls x 4 butterflies). -/
+def fwdLevel1Pack4 (p : Ptr) (packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := zetaPack4 packIdx
+    fwdBflyAt p (p + 2) 0  (pack &&& 0xFFFF)
+    fwdBflyAt p (p + 2) 4  ((pack >>> 16) &&& 0xFFFF)
+    fwdBflyAt p (p + 2) 8  ((pack >>> 32) &&& 0xFFFF)
+    fwdBflyAt p (p + 2) 12 (pack >>> 48)
+    fwdLevel1Pack4 (p + 16) (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Fused Pass 1: validate s1 coefficients < q, accumulate ||s1||^2, and apply forward NTT level len=256
+    (z = ZETAS[1] = 10810) directly from `s1Ptr` into `workPtr` (eliminates checkCoeffsLtQ + sqNorm + memcpy).
+    Returns `badNormSentinel` (> betaSq) immediately if any coefficient >= q. -/
+@[inline] private def fusedS1Pair (s1Ptr workPtr : Ptr) (off acc : UInt64) : SolanaM UInt64 := do
+  let a ← loadU16 s1Ptr off
+  let b ← loadU16 s1Ptr (off + 512)
+  let au := a.toUInt64
+  let bu := b.toUInt64
+  if au >= qVal || bu >= qVal then SolanaM.pure badNormSentinel
+  else do
+    let t := (bu * 10810) % qVal
+    storeU16 workPtr off ((au + t) % qVal).toUInt16
+    storeU16 workPtr (off + 512) ((au + qVal - t) % qVal).toUInt16
+    SolanaM.pure (acc + centerSq au + centerSq bu)
+
+def fusedS1CheckNormFwd256 (s1Ptr workPtr : Ptr) (rem4 acc : UInt64) : SolanaM UInt64 :=
+  if h : rem4 == 0 then SolanaM.pure acc
+  else do
+    let acc1 ← fusedS1Pair s1Ptr workPtr 0 acc
+    if acc1 == badNormSentinel then SolanaM.pure badNormSentinel
+    else do
+      let acc2 ← fusedS1Pair s1Ptr workPtr 2 acc1
+      if acc2 == badNormSentinel then SolanaM.pure badNormSentinel
+      else do
+        let acc3 ← fusedS1Pair s1Ptr workPtr 4 acc2
+        if acc3 == badNormSentinel then SolanaM.pure badNormSentinel
         else do
-          let t ← readU16BE st pos
-          if t < rejectBound then do
-            let coeff := t % qVal
-            svC outPoly count coeff
-            sample f (pos + 2) (count + 1)
+          let acc4 ← fusedS1Pair s1Ptr workPtr 6 acc3
+          if acc4 == badNormSentinel then SolanaM.pure badNormSentinel
           else
-            sample f (pos + 2) count
-    sample 8192 0 0
+            fusedS1CheckNormFwd256 (s1Ptr + 8) (workPtr + 8) (rem4 - 1) acc4
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-/-! ### CT/GS butterfly NTT -/
+/-- Remaining forward NTT levels len = 128 down to len = 1 (after fused level 256). -/
+def nttForwardFrom128 (poly : Ptr) : SolanaM Unit := do
+  -- len = 128: k = 2, 3 (compile-time constants)
+  fwdButterflies4 poly         (poly + 256) 7143 32
+  fwdButterflies4 (poly + 512) (poly + 768) 4043 32
+  -- len = 64: k = 4..7 (compile-time constants)
+  fwdButterflies4 poly         (poly + 128) 10984 16
+  fwdButterflies4 (poly + 256) (poly + 384) 722   16
+  fwdButterflies4 (poly + 512) (poly + 640) 5736  16
+  fwdButterflies4 (poly + 768) (poly + 896) 8155  16
+  -- len = 32, 16, 8, 4: 4-group packed twiddles
+  fwdOuterPack4 poly 64 2  2
+  fwdOuterPack4 poly 32 4  4
+  fwdOuterPack4 poly 16 8  8
+  fwdOuterPack4 poly 8  16 16
+  -- len = 2 and len = 1: specialized zero-inner-loop packed kernels
+  fwdLevel2Pack4 poly 32 32
+  fwdLevel1Pack4 poly 64 64
 
-/-- Forward NTT: CT butterfly, len=256 down to len=1.
-    Requires input coefficients in [0, q-1]. -/
+/-- Full forward NTT (len = 256..1) in-place on `poly`. -/
 def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
-  let rec level (fuel : Nat) (len k : UInt64) : SolanaM Unit :=
-    match fuel with
-    | 0 => SolanaM.pure ()
-    | f + 1 => do
-      if len == 0 then SolanaM.pure ()
-      else do
-        let rec outer (fuel2 : Nat) (start ki : UInt64) : SolanaM Unit :=
-          match fuel2 with
-          | 0 => SolanaM.pure ()
-          | g + 1 => do
-            if start >= 512 then SolanaM.pure ()
-            else do
-              let z := zeta ki
-              let rec inner (fuel3 : Nat) (j : UInt64) : SolanaM Unit :=
-                match fuel3 with
-                | 0 => SolanaM.pure ()
-                | h + 1 => do
-                  if j >= start + len then SolanaM.pure ()
-                  else do
-                    let a ← ldC poly j
-                    let b ← ldC poly (j + len)
-                    let t := (b * z) % qVal
-                    svC poly j (addModQ a t)
-                    svC poly (j + len) (subModQ a t)
-                    inner h (j + 1)
-              inner 512 start
-              outer g (start + len * 2) (ki + 1)
-        outer 512 0 k
-        level f (len / 2) (k * 2)
-  level 10 256 1
+  fwdButterflies4 poly (poly + 512) 10810 64
+  nttForwardFrom128 poly
 
-/-- Unscaled inverse NTT: GS butterfly, len=1 up to len=256.
-    Computes N * invNTT(poly) mod q. Used when N_inv is pre-folded into prepared PK. -/
-def nttInverseUnscaledSvm (poly : Ptr) : SolanaM Unit := do
-  let rec level (fuel : Nat) (len : UInt64) : SolanaM Unit :=
-    match fuel with
-    | 0 => SolanaM.pure ()
-    | f + 1 =>
-      if len > 256 then SolanaM.pure ()
-      else do
-        let kBase := 512 / (len * 2)
-        let rec outer (fuel2 : Nat) (start groupIdx : UInt64) : SolanaM Unit :=
-          match fuel2 with
-          | 0 => SolanaM.pure ()
-          | g + 1 =>
-            if start >= 512 then SolanaM.pure ()
-            else do
-              let z := invZeta (kBase + groupIdx)
-              let rec inner (fuel3 : Nat) (j : UInt64) : SolanaM Unit :=
-                match fuel3 with
-                | 0 => SolanaM.pure ()
-                | h + 1 =>
-                  if j >= start + len then SolanaM.pure ()
-                  else do
-                    let u ← ldC poly j
-                    let v ← ldC poly (j + len)
-                    svC poly j (addModQ u v)
-                    svC poly (j + len) ((subModQ u v * z) % qVal)
-                    inner h (j + 1)
-              inner 512 start
-              outer g (start + len * 2) (groupIdx + 1)
-        outer 512 0 0
-        level f (len * 2)
-  level 10 1
+/-! ### Unrolled x4 pointwise multiply & inverse NTT kernels -/
 
-/-- Full inverse NTT: GS butterfly + 1/N scaling. -/
-def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
-  nttInverseUnscaledSvm poly
-  let rec scale (fuel : Nat) (i : UInt64) : SolanaM Unit :=
-    match fuel with
-    | 0 => SolanaM.pure ()
-    | f + 1 =>
-      if i >= 512 then SolanaM.pure ()
-      else do
-        let v ← ldC poly i
-        svC poly i ((v * nInvVal) % qVal)
-        scale f (i + 1)
-  scale 512 0
+@[inline] private def pwMulAt (a b : Ptr) (off : UInt64) : SolanaM Unit := do
+  let ai ← loadU16 a off
+  let bi ← loadU16 b off
+  storeU16 a off ((ai.toUInt64 * bi.toUInt64) % qVal).toUInt16
 
-def pointwiseMul (a b result : Ptr) : Nat → SolanaM Unit
-  | 0 => SolanaM.pure ()
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let ai ← ldC a i
-    let bi ← ldC b i
-    svC result i ((ai * bi) % qVal)
-    pointwiseMul a b result n
+/-- In-place pointwise multiplication `a[i] = (a[i] * b[i]) % q`, unrolled x4 (128 iters). -/
+def pointwiseMulInPlace4 (a b : Ptr) (rem4 : UInt64) : SolanaM Unit :=
+  if h : rem4 == 0 then SolanaM.pure ()
+  else do
+    pwMulAt a b 0
+    pwMulAt a b 2
+    pwMulAt a b 4
+    pwMulAt a b 6
+    pointwiseMulInPlace4 (a + 8) (b + 8) (rem4 - 1)
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-def polySub (a b result : Ptr) : Nat → SolanaM Unit
-  | 0 => SolanaM.pure ()
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let ai ← ldC a i
-    let bi ← ldC b i
-    svC result i (subModQ ai bi)
-    polySub a b result n
+/-- Unrolled x4 inverse GS butterfly inner loop (`rem4 = len / 4`). 4 reg args -> 0 spills. -/
+def invButterflies4 (pA pB : Ptr) (z rem4 : UInt64) : SolanaM Unit :=
+  if h : rem4 == 0 then SolanaM.pure ()
+  else do
+    invBflyAt pA pB 0 z
+    invBflyAt pA pB 2 z
+    invBflyAt pA pB 4 z
+    invBflyAt pA pB 6 z
+    invButterflies4 (pA + 8) (pB + 8) z (rem4 - 1)
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-def sqNorm (p : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
-  | 0 => SolanaM.pure acc
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let v ← ldC p i
-    let centered := if v > qVal / 2 then v - qVal else v
-    sqNorm p (acc + centered * centered) n
+/-- Specialized zero-inner-loop inverse NTT level len = 1 (64 packed calls x 4 butterflies). -/
+def invLevel1Pack4 (p : Ptr) (packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := invZetaPack4 packIdx
+    invBflyAt p (p + 2) 0  (pack &&& 0xFFFF)
+    invBflyAt p (p + 2) 4  ((pack >>> 16) &&& 0xFFFF)
+    invBflyAt p (p + 2) 8  ((pack >>> 32) &&& 0xFFFF)
+    invBflyAt p (p + 2) 12 (pack >>> 48)
+    invLevel1Pack4 (p + 16) (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-/-- Fused s0 = c - s1h (mod q) and squared L2 norm accumulation.
-    Eliminates a 512-coefficient stack write/read round-trip. -/
-def subSqNorm (cPtr s1hPtr : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
-  | 0 => SolanaM.pure acc
-  | n + 1 => do
-    let i := (511 - n).toUInt64
-    let ci ← ldC cPtr i
-    let bi ← ldC s1hPtr i
-    let v := subModQ ci bi
-    let centered := if v > qVal / 2 then v - qVal else v
-    subSqNorm cPtr s1hPtr (acc + centered * centered) n
+/-- Specialized zero-inner-loop inverse NTT level len = 2 (32 packed calls x 4 groups x 2 butterflies). -/
+def invLevel2Pack4 (p : Ptr) (packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := invZetaPack4 packIdx
+    let z0 := pack &&& 0xFFFF
+    invBflyAt p (p + 4) 0 z0
+    invBflyAt p (p + 4) 2 z0
+    let z1 := (pack >>> 16) &&& 0xFFFF
+    invBflyAt p (p + 4) 8 z1
+    invBflyAt p (p + 4) 10 z1
+    let z2 := (pack >>> 32) &&& 0xFFFF
+    invBflyAt p (p + 4) 16 z2
+    invBflyAt p (p + 4) 18 z2
+    let z3 := pack >>> 48
+    invBflyAt p (p + 4) 24 z3
+    invBflyAt p (p + 4) 26 z3
+    invLevel2Pack4 (p + 32) (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-/-- Verify a Falcon-512 signature on-chain.
-    hNttScaled: prepared public key in NTT form with N_inv pre-folded
-                (NTT(h) * N_inv mod q, 512 x u16 LE, each < q)
+/-- 4-group batched outer loop for inverse NTT levels len = 4, 8, 16, 32. -/
+def invOuterPack4 (p : Ptr) (halfBytes packIdx remPacks : UInt64) : SolanaM Unit :=
+  if h : remPacks == 0 then SolanaM.pure ()
+  else do
+    let pack := invZetaPack4 packIdx
+    let rem4 := halfBytes >>> 3
+    let step := halfBytes <<< 1
+    invButterflies4 p (p + halfBytes) (pack &&& 0xFFFF) rem4
+    let p1 := p + step
+    invButterflies4 p1 (p1 + halfBytes) ((pack >>> 16) &&& 0xFFFF) rem4
+    let p2 := p1 + step
+    invButterflies4 p2 (p2 + halfBytes) ((pack >>> 32) &&& 0xFFFF) rem4
+    let p3 := p2 + step
+    invButterflies4 p3 (p3 + halfBytes) (pack >>> 48) rem4
+    invOuterPack4 (p3 + step) halfBytes (packIdx + 1) (remPacks - 1)
+termination_by remPacks.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Unscaled inverse NTT levels len = 1 up to len = 128 (level 256 fused into subSqNorm). -/
+def nttInverseTo128 (poly : Ptr) : SolanaM Unit := do
+  -- len = 1 and len = 2: specialized zero-inner-loop packed kernels
+  invLevel1Pack4 poly 64 64
+  invLevel2Pack4 poly 32 32
+  -- len = 4, 8, 16, 32: 4-group packed twiddles
+  invOuterPack4 poly 8  16 16
+  invOuterPack4 poly 16 8  8
+  invOuterPack4 poly 32 4  4
+  invOuterPack4 poly 64 2  2
+  -- len = 64: k = 4..7 (compile-time constants)
+  invButterflies4 poly         (poly + 128) 4134  16
+  invButterflies4 (poly + 256) (poly + 384) 6553  16
+  invButterflies4 (poly + 512) (poly + 640) 11567 16
+  invButterflies4 (poly + 768) (poly + 896) 1305  16
+  -- len = 128: k = 2, 3 (compile-time constants)
+  invButterflies4 poly         (poly + 256) 8246 32
+  invButterflies4 (poly + 512) (poly + 768) 5146 32
+
+/-- Fused final inverse NTT level len = 256 (z = INV_ZETAS[1] = 1479) + s0 = c - s1h + ||s0||^2.
+    Eliminates 512 stack stores + 512 stack loads. -/
+@[inline] private def fusedInv256Pair (cPtr workPtr : Ptr) (off acc : UInt64) : SolanaM UInt64 := do
+  let u ← loadU16 workPtr off
+  let v ← loadU16 workPtr (off + 512)
+  let c0 ← loadU16 cPtr off
+  let c1 ← loadU16 cPtr (off + 512)
+  let uu := u.toUInt64
+  let vu := v.toUInt64
+  let s1h0 := (uu + vu) % qVal
+  let s1h1 := ((uu + qVal - vu) * 1479) % qVal
+  let s0_0 := (c0.toUInt64 + qVal - s1h0) % qVal
+  let s0_1 := (c1.toUInt64 + qVal - s1h1) % qVal
+  SolanaM.pure (acc + centerSq s0_0 + centerSq s0_1)
+
+def fusedInv256SubSqNorm (cPtr workPtr : Ptr) (rem4 acc : UInt64) : SolanaM UInt64 :=
+  if h : rem4 == 0 then SolanaM.pure acc
+  else do
+    let acc1 ← fusedInv256Pair cPtr workPtr 0 acc
+    let acc2 ← fusedInv256Pair cPtr workPtr 2 acc1
+    let acc3 ← fusedInv256Pair cPtr workPtr 4 acc2
+    let acc4 ← fusedInv256Pair cPtr workPtr 6 acc3
+    fusedInv256SubSqNorm (cPtr + 8) (workPtr + 8) (rem4 - 1) acc4
+termination_by rem4.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-! ### Top-level Falcon-512 verifier (144-byte domain-separated message) -/
+
+/-- Verify a Falcon-512 signature on-chain over a 144-byte message.
+    hNttScaled: prepared public key NTT(h) * N_inv mod q (512 x u16 LE, each < q)
     s1Coeff: signature s1 in coefficient form (512 x u16 LE, each < q)
-    saltPtr: 40-byte salt, msgPtr: message, msgLen: message byte length (<= 1024) -/
-def falconVerifyCoeff (hNttScaled s1Coeff saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
-  -- 1. Reject non-canonical s1 coefficients (>= q)
-  let s1Ok ← checkCoeffsLtQ s1Coeff 512
-  if !s1Ok then SolanaM.pure false
+    saltPtr: 40-byte salt, msgPtr: 144-byte message -/
+def falconVerifyCoeff144 (hNttScaled s1Coeff saltPtr msgPtr : Ptr) : SolanaM Bool := do
+  let workPoly ← stackAlloc 1024
+  -- 1. Fused: reject non-canonical s1 (>= q), compute ||s1||^2, and apply forward NTT level 256
+  let n1 ← fusedS1CheckNormFwd256 s1Coeff workPoly 64 0
+  if n1 > betaSq then SolanaM.pure false
   else do
     let st ← stackAlloc 200
     let cBuf ← stackAlloc 40
     let bBuf ← stackAlloc 200
     let cPoly ← stackAlloc 1024
-    let workPoly ← stackAlloc 1024
-    -- 2. hashToPoint -> c (multi-block SHAKE-256, fail-closed)
-    let htpOk ← hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
+    -- 2. hashToPoint -> cPoly (word-aligned 144-byte SHAKE-256, fail-closed)
+    let htpOk ← hashToPointSvm144 st cBuf bBuf cPoly saltPtr msgPtr
     if !htpOk then SolanaM.pure false
     else do
-      -- 3. ||s1||^2 directly from coefficient form
-      let n1 ← sqNorm s1Coeff 0 512
-      if n1 > betaSq then SolanaM.pure false
-      else do
-        -- 4. Copy s1 to work buffer and forward NTT
-        memcpy workPoly s1Coeff 1024
-        nttForwardSvm workPoly
-        -- 5. s1h_ntt = s1_ntt * (h_ntt * N_inv)
-        pointwiseMul workPoly hNttScaled workPoly 512
-        -- 6. unscaled invNTT -> s1h in coefficient domain (N_inv already applied)
-        nttInverseUnscaledSvm workPoly
-        -- 7. Fused s0 = c - s1h and ||s0||^2
-        let n0 ← subSqNorm cPoly workPoly 0 512
-        -- 8. Check total squared norm <= betaSq
-        SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
+      -- 3. Remaining forward NTT levels len = 128..1
+      nttForwardFrom128 workPoly
+      -- 4. s1h_ntt = s1_ntt * (h_ntt * N_inv)
+      pointwiseMulInPlace4 workPoly hNttScaled 128
+      -- 5. Unscaled inverse NTT levels len = 1..128
+      nttInverseTo128 workPoly
+      -- 6. Fused inverse NTT level 256 + s0 = c - s1h + ||s0||^2
+      let n0 ← fusedInv256SubSqNorm cPoly workPoly 64 0
+      -- 7. Check total squared norm <= betaSq
+      SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
 
 end LeanPqc.Falcon.SvmVerify

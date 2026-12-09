@@ -33,16 +33,15 @@ Five PQC signature verification schemes in Lean 4, targeting Solana on-chain ver
 
 The registry stores a prepared Falcon-512 public key (`NTT(h) * N_inv mod q`, 1,024 bytes) on-chain so verify transactions reference a 32-byte account pubkey instead of sending the public key inline.
 
-The program compiles to a 40,000-byte sBPF v3 binary via `lean-svm --certify`, certified at all 3 compiler levels (lowering, optimization, refinement), with 0 heap allocation and 2,800 bytes peak stack (under Solana's 4 KB stack frame limit).
+The program compiles to a 27,272-byte sBPF v3 binary via `lean-svm --certify`, certified at all 3 compiler levels (lowering, optimization, refinement), with 0 heap allocation and 2,776 bytes peak stack (under Solana's 4 KB stack frame limit). Live mainnet verification consumes ~173k CU (172,841 - 182,422 CU depending on SHAKE-256 rejection sampling blocks; Register consumes 2,947 CU).
 
 On-chain pipeline (`LeanPqc.Falcon.SvmVerify`):
-1. Canonical range check: rejects any `s1` coefficient `>= 12289` (prevents signature malleability)
-2. Multi-block SHAKE-256 `hashToPoint` over stack-based `keccak-f[1600]` (fail-closed)
-3. Direct `||s1||^2` norm check from coefficient-form `s1`
-4. Forward CT butterfly NTT (`psi = 49`) with branch-subtract modular arithmetic
-5. Pointwise multiplication with pre-scaled `NTT(h) * N_inv`
-6. Unscaled GS inverse butterfly NTT (no separate `1/N` scaling pass)
-7. Fused `s0 = c - s1*h` and `||s0||^2` norm check against `beta^2 = 34034726`
+1. Fused `s1` pass: rejects non-canonical `s1` coefficients `>= 12289`, accumulates `||s1||^2`, and applies forward NTT level `len=256` (`z = 10810`) directly into the stack work buffer
+2. Word-aligned 144-byte SHAKE-256 `hashToPoint` over zero-spill 6-lane-complemented `keccak-f[1600]` (fail-closed)
+3. Forward CT butterfly NTT (`len=128..1`): compile-time constants for `len=128, 64`, 4x-packed `UInt64` balanced depth-7 binary-tree twiddle lookups (`zetaPack4`), unrolled x4 pointer-stepped 1-CU `mod64` butterflies, and specialized zero-inner-loop `len=2, 1` kernels
+4. Unrolled x4 pointer-stepped pointwise multiplication with pre-scaled `NTT(h) * N_inv`
+5. Unscaled GS inverse butterfly NTT (`len=1..128`) with 4x-packed `invZetaPack4` and specialized `len=1, 2` kernels
+6. Fused final inverse NTT level `len=256` (`z = 1479`) + `s0 = c - s1*h` + `||s0||^2` norm check against `beta^2 = 34034726`
 
 **Account layout (1,068 bytes):**
 
@@ -62,9 +61,9 @@ Current wire format sends uncompressed `s1` (1,073 B IX data, fitting comfortabl
 
 ## On-chain program
 
-| Program | Certified sBPF v3 Binary | Stack | Status |
-|---|---|---|---|
-| `FalconRegistry` | 40,000 B | 2,800 B | Certified (all 3 levels, 0 heap). Mainnet program: [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) |
+| Program | Certified sBPF v3 Binary | Stack | Mainnet CU | Status |
+|---|---|---|---|---|
+| `FalconRegistry` | 27,272 B | 2,776 B | ~173k verify / 2,947 register | Certified (all 3 levels, 0 heap). Mainnet program: [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) |
 
 Additional on-chain programs (ML-DSA-65, SPHINCS+-128f, multi-scheme cold-storage multisig) are on the roadmap; `FalconRegistry` is the single active Solana contract in this repository.
 
@@ -110,11 +109,10 @@ Reproducible on-chain verification uses [lean-svm-verify](https://github.com/ory
 
 ## Next milestones
 
-1. Redeploy upgraded `FalconRegistry` (`40,000 B`) to mainnet and re-verify on OtterSec
-2. Publish `lean-pqc@0.7.0` to npm
-3. Propose static `.rodata` byte-table intrinsic to `lean-svm` to replace `if/else` twiddle tables (target: beat 175k CU)
-4. On-chain FIPS 206 Golomb-Rice decompression (666 B compressed signatures)
-5. Port 7-layer NTT for ML-DSA-65 e2e verification and validate SPHINCS+-128f against NIST vectors
+1. On-chain FIPS 206 Golomb-Rice decompression (666 B compressed signatures)
+2. Static `.rodata` byte-table intrinsic proposal to `lean-svm` for further binary size and CU reduction
+3. End-to-end formal equivalence proof between `SvmVerify` and pure `Falcon.verify`
+4. Port 7-layer NTT for ML-DSA-65 e2e verification and validate SPHINCS+-128f against NIST vectors
 
 ## Building
 

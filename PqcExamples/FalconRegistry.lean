@@ -125,7 +125,7 @@ def signedMsgSize : UInt64 := 144  -- progId(32) + registry(32) + nonce(8) + amo
   pubkeyCopy (msgBuf + 112) (AccountView.keyPtr dest)
   -- Falcon-512 verification over domain-separated message
   let hNttScaled := regData + pkOffset
-  let valid ← falconVerifyCoeff hNttScaled s1Coeff saltPtr msgBuf signedMsgSize
+  let valid ← falconVerifyCoeff144 hNttScaled s1Coeff saltPtr msgBuf
   SolanaM.require valid Err.invalidArgument
   -- Increment nonce (anti-replay)
   let newNonce ← checkedAdd64 nonce 1
