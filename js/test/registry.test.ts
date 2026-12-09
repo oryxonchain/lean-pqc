@@ -14,8 +14,12 @@ import {
   buildRegistryMessage,
   buildRegistryRegisterInstruction,
   buildRegistryVerifyInstruction,
+  buildRegistryVerifyCompressedInstruction,
   buildRegistryRegisterIx,
   buildRegistryVerifyIx,
+  buildRegistryVerifyCompressedIx,
+  FALCON_REGISTRY_DATA_SIZE,
+  FALCON_VAULT_DATA_SIZE,
 } from "../src/solana";
 import {
   nttForward,
@@ -117,20 +121,26 @@ describe("FalconRegistry: register instruction (init-only)", () => {
     assert.throws(() => buildRegistryRegisterInstruction(new Uint8Array(1023)), /1024/);
   });
 
-  it("register IX builder sets correct account metas", () => {
+  it("register IX builder sets correct account metas (two-way bound vault)", () => {
     const programId = new Uint8Array(32);
     const authority = new Uint8Array(32);
     const registryPda = new Uint8Array(32);
+    const vault = new Uint8Array(32);
     const preparedPk = new Uint8Array(1024);
     crypto.getRandomValues(authority);
     crypto.getRandomValues(registryPda);
+    crypto.getRandomValues(vault);
 
-    const ix = buildRegistryRegisterIx({ programId, authority, registryPda, preparedPkBytes: preparedPk });
+    const ix = buildRegistryRegisterIx({ programId, authority, registryPda, vault, preparedPkBytes: preparedPk });
     assert.strictEqual(ix.keys.length, 4);
     assert.strictEqual(ix.keys[0].isSigner, true);
     assert.strictEqual(ix.keys[1].isWritable, true);
+    assert.strictEqual(ix.keys[2].isWritable, true);
+    assert.deepStrictEqual(ix.keys[2].pubkey, vault);
     assert.strictEqual(ix.data[0], 0x00);
     assert.strictEqual(ix.data.length, 1025);
+    assert.strictEqual(FALCON_REGISTRY_DATA_SIZE, 1100);
+    assert.strictEqual(FALCON_VAULT_DATA_SIZE, 36);
   });
 });
 
@@ -193,12 +203,66 @@ describe("FalconRegistry: verify instruction (144-byte domain-separated on-chain
     assert.strictEqual(ix.data.length, 1073);
   });
 
-  it("TX size with Falcon verify fits in v1 TX", () => {
+  it("TX size with uncompressed Falcon verify fits in Solana v1 TX (4096B)", () => {
     const txOverhead = 64 + 32 + 1 + 32;
     const accountRefs = 4 * 32;
     const ixHeader = 4;
     const ixData = 1073;
     const total = txOverhead + accountRefs + ixHeader + ixData;
     assert.ok(total < 4096, `Falcon verify TX (${total}B) must fit in v1 TX (4096B)`);
+  });
+});
+
+describe("FalconRegistry: verifyCompressed instruction (0x02, FIPS 206 Golomb-Rice)", () => {
+  const compressedSig = new Uint8Array(666);
+  compressedSig[0] = 0x39;
+  crypto.getRandomValues(compressedSig.subarray(1));
+
+  it("produces correct layout: tag(1=0x02) + amount(8) + compressedSig(666) = 675", () => {
+    const ix = buildRegistryVerifyCompressedInstruction(250000n, compressedSig);
+    assert.strictEqual(ix.length, 675);
+    assert.strictEqual(ix[0], 0x02);
+    const view = new DataView(ix.buffer, ix.byteOffset);
+    assert.strictEqual(view.getBigUint64(1, true), 250000n);
+    assert.strictEqual(ix[9], 0x39);
+    assert.deepStrictEqual(ix.slice(9), compressedSig);
+  });
+
+  it("rejects wrong header byte and out-of-range lengths", () => {
+    const badHdr = new Uint8Array(compressedSig);
+    badHdr[0] = 0x3a;
+    assert.throws(() => buildRegistryVerifyCompressedInstruction(1000n, badHdr), /0x39/);
+    assert.throws(() => buildRegistryVerifyCompressedInstruction(1000n, new Uint8Array([0x39, 0x00])), /42..1065/);
+    const tooLong = new Uint8Array(1066);
+    tooLong[0] = 0x39;
+    assert.throws(() => buildRegistryVerifyCompressedInstruction(1000n, tooLong), /42..1065/);
+  });
+
+  it("verifyCompressed IX builder sets correct account metas", () => {
+    const programId = new Uint8Array(32);
+    const authority = new Uint8Array(32);
+    const registryPda = new Uint8Array(32);
+    const vault = new Uint8Array(32);
+    const dest = new Uint8Array(32);
+    const ix = buildRegistryVerifyCompressedIx({
+      programId, authority, registryPda, vault, dest,
+      amount: 5000n, compressedSig,
+    });
+    assert.strictEqual(ix.keys.length, 4);
+    assert.strictEqual(ix.keys[0].isSigner, true);
+    assert.strictEqual(ix.keys[1].isWritable, true);
+    assert.strictEqual(ix.keys[2].isWritable, true);
+    assert.strictEqual(ix.keys[3].isWritable, true);
+    assert.strictEqual(ix.data[0], 0x02);
+    assert.strictEqual(ix.data.length, 675);
+  });
+
+  it("compressed Falcon verify fits in BOTH legacy 1232B TX and 3x multi-sig in v1 4096B TX", () => {
+    const legacyOverhead = 65 + 3 + 32 + 5 * 32 + 12; // 1 sig + header + blockhash + 5 keys + ix hdr
+    const legacyTotal = legacyOverhead + 675;
+    assert.ok(legacyTotal < 1232, `Compressed verify legacy TX (${legacyTotal}B) must fit in 1232B`);
+
+    const v1MultiSigTotal = 256 + 3 * 675; // 3 compressed Falcon-512 verify payloads in a single v1 TX
+    assert.ok(v1MultiSigTotal < 4096, `3x compressed Falcon v1 TX (${v1MultiSigTotal}B) must fit in 4096B`);
   });
 });

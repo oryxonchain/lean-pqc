@@ -5,10 +5,12 @@ import { createHash } from "crypto";
  * Solana transaction builders for PQ signature verification.
  *
  * Supports:
- *   1. FalconRegistry (mainnet):
- *      - Register (0x00): tag(1) + preparedPk(1024) = 1025 bytes
- *        preparedPk = NTT(h) * N_INV mod q, 512 x u16 LE
- *      - Verify (0x01): tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes
+ *   1. FalconRegistry (v0.8.0, two-way bound registry <-> vault):
+ *      - Registry account: 1100 bytes (FALN + authority + preparedPk + nonce + boundVault)
+ *      - Vault account:    36 bytes   (VALT + boundRegistry)
+ *      - Register (0x00): tag(1) + preparedPk(1024) = 1025 bytes (init-only on both accounts)
+ *      - Verify (0x01):   tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes (v1 4KB fast path)
+ *      - VerifyCompressed (0x02): tag(1) + amount(8) + compressedSig(1+40+compLen) (~675 B, legacy & v1)
  *        Signed message (computed on-chain, 144 bytes):
  *        progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)
  *   2. PqcVault / PqcVaultSha256 (Lamport reference vaults):
@@ -204,16 +206,40 @@ export function buildRegistryVerifyInstruction(
 }
 
 /**
- * Build a TransactionInstruction-compatible object for FalconRegistry register.
- * preparedPkBytes: 1024 bytes from serializePreparedPk(preparePubkey(h)).
+ * Build FalconRegistry verifyCompressed instruction data (0x02, FIPS 206 Golomb-Rice).
+ *
+ * Layout: tag(1 = 0x02) + amount(8 LE) + compressedSig(header 0x39 + salt 40 B + compressed s1)
+ * Typical total length: ~675 bytes (fits both legacy 1,232 B and Solana v1 4,096 B TXs).
+ */
+export function buildRegistryVerifyCompressedInstruction(
+  amount: bigint,
+  compressedSig: Uint8Array
+): Uint8Array {
+  if (compressedSig.length < 42 || compressedSig.length > 1065) {
+    throw new Error(`Compressed Falcon-512 sig must be 42..1065 bytes, got ${compressedSig.length}`);
+  }
+  if (compressedSig[0] !== 0x39) {
+    throw new Error(`Invalid Falcon-512 compressed header: expected 0x39, got 0x${compressedSig[0].toString(16)}`);
+  }
+  const ix = new Uint8Array(1 + 8 + compressedSig.length);
+  const view = new DataView(ix.buffer);
+  ix[0] = 0x02;
+  view.setBigUint64(1, amount, true);
+  ix.set(compressedSig, 9);
+  return ix;
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry register (v0.8.0).
+ * Atomically binds registry (1100 B, magic == 0) and vault (36 B, magic == 0) two-way.
  */
 export function buildRegistryRegisterIx(params: {
   programId: Uint8Array;
   authority: Uint8Array;
   registryPda: Uint8Array;
+  vault: Uint8Array;
   preparedPkBytes: Uint8Array;
-  dummyAccount1?: Uint8Array;
-  dummyAccount2?: Uint8Array;
+  dummyAccount?: Uint8Array;
 }): {
   programId: Uint8Array;
   keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
@@ -225,10 +251,39 @@ export function buildRegistryRegisterIx(params: {
     keys: [
       { pubkey: params.authority, isSigner: true, isWritable: false },
       { pubkey: params.registryPda, isSigner: false, isWritable: true },
-      { pubkey: params.dummyAccount1 || dummy, isSigner: false, isWritable: false },
-      { pubkey: params.dummyAccount2 || dummy, isSigner: false, isWritable: false },
+      { pubkey: params.vault, isSigner: false, isWritable: true },
+      { pubkey: params.dummyAccount || dummy, isSigner: false, isWritable: false },
     ],
     data: buildRegistryRegisterInstruction(params.preparedPkBytes),
+  };
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry verifyCompressed (0x02).
+ * Accepts a standard FIPS 206 compressed Falcon-512 signature (0x39 || salt(40) || compS1).
+ */
+export function buildRegistryVerifyCompressedIx(params: {
+  programId: Uint8Array;
+  authority: Uint8Array;
+  registryPda: Uint8Array;
+  vault: Uint8Array;
+  dest: Uint8Array;
+  amount: bigint;
+  compressedSig: Uint8Array;
+}): {
+  programId: Uint8Array;
+  keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  return {
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.registryPda, isSigner: false, isWritable: true },
+      { pubkey: params.vault, isSigner: false, isWritable: true },
+      { pubkey: params.dest, isSigner: false, isWritable: true },
+    ],
+    data: buildRegistryVerifyCompressedInstruction(params.amount, params.compressedSig),
   };
 }
 
@@ -298,3 +353,7 @@ export function buildPqVerifyInstruction(params: {
 
 /** Mainnet program ID for the Falcon Key Registry. */
 export const FALCON_REGISTRY_PROGRAM_ID = "7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp";
+/** Registry account size in bytes (v0.8.0: FALN + authority + preparedPk + nonce + boundVault). */
+export const FALCON_REGISTRY_DATA_SIZE = 1100;
+/** Bound vault account size in bytes (v0.8.0: VALT + boundRegistry). */
+export const FALCON_VAULT_DATA_SIZE = 36;

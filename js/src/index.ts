@@ -11,8 +11,13 @@ export {
   buildRegistryMessage,
   buildRegistryRegisterInstruction,
   buildRegistryVerifyInstruction,
+  buildRegistryVerifyCompressedInstruction,
   buildRegistryRegisterIx,
   buildRegistryVerifyIx,
+  buildRegistryVerifyCompressedIx,
+  FALCON_REGISTRY_PROGRAM_ID,
+  FALCON_REGISTRY_DATA_SIZE,
+  FALCON_VAULT_DATA_SIZE,
 } from "./solana";
 export type { LamportOnChainKey, HashFunction } from "./solana";
 export {
@@ -29,4 +34,3 @@ export {
   INV_ZETAS,
   Q, N, PSI, PSI_INV, N_INV,
 } from "./falcon-ntt";
-export { FALCON_REGISTRY_PROGRAM_ID } from "./solana";

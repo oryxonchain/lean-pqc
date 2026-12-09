@@ -1,20 +1,37 @@
 /-
-  PqcExamples.FalconRegistry
-  On-chain Falcon-512 key registry and PQ-gated vault for Solana.
+  PqcExamples.FalconRegistry (v0.8.0)
+  On-chain Falcon-512 key registry and two-way bound PQ-gated vault for Solana.
 
-  Account layout (Registry, 1068 bytes):
-    [0..4]       FALN magic (0x46414C4E)
-    [4..36]      authority ed25519 pubkey
-    [36..1060]   prepared Falcon-512 PK: NTT(h) * N_inv mod q (512 x u16 LE, each < 12289)
-    [1060..1068] nonce (u64 LE, incremented on each verified transfer)
+  Account layouts:
+    Registry (1100 bytes):
+      [0..4]       FALN magic (0x46414C4E)
+      [4..36]      authority ed25519 pubkey
+      [36..1060]   prepared Falcon-512 PK: NTT(h) * N_inv mod q (512 x u16 LE, each < 12289)
+      [1060..1068] nonce (u64 LE, incremented on each verified transfer)
+      [1068..1100] bound vault pubkey (32 bytes, immutable once registered)
+
+    Vault (36 bytes):
+      [0..4]       VALT magic (0x544C4156)
+      [4..36]      bound registry pubkey (32 bytes, immutable once registered)
+
+  Security invariant:
+    Register (0x00) is init-only on BOTH registry (magic == 0) and vault (magic == 0),
+    atomically writing a mutual pubkey binding (registry.vault = vault.key and
+    vault.registry = registry.key). Every verify instruction checks BOTH directions
+    of the binding so no attacker-controlled registry can ever drain a foreign vault.
 
   Instructions:
-    0x00 Register (init-only): tag(1) + preparedPk(1024) = 1025 bytes.
-         Immutable once initialized (magic == 0 required) so classical Ed25519
-         cannot overwrite a registered PQ key or reset its nonce.
-    0x01 Verify: tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes.
-         On-chain domain-separated signed message (144 bytes):
-           progId(32) || registry_key(32) || nonce(8) || amount(8) || vault_key(32) || dest_key(32)
+    0x00 Register (init-only, 1025 bytes): tag(1) + preparedPk(1024).
+         Accounts: [authority (signer), registry (w), vault (w), _dest]
+    0x01 Verify (uncompressed s1, 1073 bytes, fast path for Solana v1 4KB TXs):
+         tag(1) + amount(8) + salt(40) + s1Coeff(1024).
+         Accounts: [authority (signer), registry (w), vault (w), dest (w)]
+    0x02 VerifyCompressed (FIPS 206 Golomb-Rice, ~675 bytes, fits legacy 1232 B & v1 4KB TXs):
+         tag(1) + amount(8) + header(1 = 0x39) + salt(40) + compressedS1(compLen).
+         Accounts: [authority (signer), registry (w), vault (w), dest (w)]
+
+  On-chain domain-separated signed message (144 bytes):
+    progId(32) || registry_key(32) || nonce(8) || amount(8) || vault_key(32) || dest_key(32)
 -/
 import LeanSVM
 import LeanPqc.Falcon.SvmVerify
@@ -26,14 +43,24 @@ namespace PqcExamples.FalconRegistry
 
 def preparedPkSize : Nat := 1024
 def magicRegistry : UInt32 := 0x46414C4E  -- "FALN" in ASCII LE
-def magicClosed : UInt32 := 0x44454144    -- "DEAD"
+def magicVault : UInt32 := 0x544C4156     -- "VALT" in ASCII LE
+def falconSigHeader : UInt8 := 0x39       -- FIPS 206 Falcon-512 compressed header (0x30 | log2(512))
+
 def magicOffset : UInt64 := 0
 def authorityOffset : UInt64 := 4
 def pkOffset : UInt64 := 36
 def nonceOffset : UInt64 := 1060
-def registryDataSize : Nat := 1068  -- magic(4) + authority(32) + preparedPK(1024) + nonce(8)
-def registerIxDataSize : Nat := 1 + preparedPkSize
-def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
+def boundVaultOffset : UInt64 := 1068
+def registryDataSize : Nat := 1100  -- magic(4) + authority(32) + preparedPK(1024) + nonce(8) + vault(32)
+
+def vaultMagicOffset : UInt64 := 0
+def vaultRegistryOffset : UInt64 := 4
+def vaultDataSize : Nat := 36       -- magic(4) + registry(32)
+
+def registerIxDataSize : Nat := 1 + preparedPkSize            -- 1025 bytes
+def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024               -- 1073 bytes (uncompressed s1)
+def verifyCompressedMinSize : Nat := 1 + 8 + 1 + 40 + 1       -- 51 bytes min (typical ~675 bytes)
+def verifyCompressedMaxSize : Nat := 1 + 8 + 1 + 40 + 1024    -- 1074 bytes max
 def signedMsgSize : UInt64 := 144  -- progId(32) + registry(32) + nonce(8) + amount(8) + vault(32) + dest(32)
 
 @[inline] def transferLamports (fromAcc toAcc : AccountView) (amount : UInt64) : SolanaM Unit := do
@@ -44,37 +71,53 @@ def signedMsgSize : UInt64 := 144  -- progId(32) + registry(32) + nonce(8) + amo
   AccountView.setLamports fromAcc newFrom
   AccountView.setLamports toAcc newTo
 
-@[inline] def processRegister (authority registry : AccountView) (ix : LeanSVM.ByteSlice)
+@[inline] def processRegister (authority registry vault : AccountView) (ix : LeanSVM.ByteSlice)
     (progId : Ptr) : SolanaM Unit := do
   AccountView.requireNonDup authority Err.invalidAccountData
   AccountView.requireNonDup registry Err.invalidAccountData
+  AccountView.requireNonDup vault Err.invalidAccountData
   let signed ← AccountView.isSigner authority
   SolanaM.require signed Err.missingRequiredSignature
   let regW ← AccountView.isWritable registry
   SolanaM.require regW Err.invalidAccountData
-  let owned ← pubkeyEq (AccountView.ownerPtr registry) progId
-  SolanaM.require owned Err.illegalOwner
+  let regOwned ← pubkeyEq (AccountView.ownerPtr registry) progId
+  SolanaM.require regOwned Err.illegalOwner
   let regLen ← AccountView.dataLen registry
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
+  let vaultW ← AccountView.isWritable vault
+  SolanaM.require vaultW Err.invalidAccountData
+  let vaultOwned ← pubkeyEq (AccountView.ownerPtr vault) progId
+  SolanaM.require vaultOwned Err.illegalOwner
+  let vaultLen ← AccountView.dataLen vault
+  SolanaM.require (vaultLen == vaultDataSize.toUInt64) Err.invalidAccountData
+  let regIsVault ← pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr vault)
+  SolanaM.require (!regIsVault) Err.invalidArgument
   SolanaM.require (ix.len >= registerIxDataSize.toUInt64) Err.invalidInstructionData
   let regData := AccountView.dataPtr registry
-  -- Init-only: reject already-initialized (FALN) or closed (DEAD) accounts.
-  -- Classical Ed25519 alone must never overwrite a registered PQ public key or reset nonce.
-  let magic ← loadU32 regData magicOffset
-  SolanaM.require (magic == 0) Err.accountAlreadyInitialized
+  let vaultData := AccountView.dataPtr vault
+  -- Init-only on BOTH registry and vault: prevents Ed25519 key overwrite AND foreign vault hijack.
+  let regMagic ← loadU32 regData magicOffset
+  SolanaM.require (regMagic == 0) Err.accountAlreadyInitialized
+  let vaultMagic ← loadU32 vaultData vaultMagicOffset
+  SolanaM.require (vaultMagic == 0) Err.accountAlreadyInitialized
   -- Validate all 512 prepared PK coefficients are canonical (< q = 12289)
   let pkPtr := ix.ptr + 1
   let pkCanonical ← checkCoeffsLtQ pkPtr 512
   SolanaM.require pkCanonical Err.invalidInstructionData
-  -- Write magic, authority, prepared PK, nonce = 0
+  -- Atomically initialize two-way bound registry <-> vault pair
   storeU32 regData magicOffset magicRegistry
   pubkeyCopy (regData + authorityOffset) (AccountView.keyPtr authority)
   memcpy (regData + pkOffset) pkPtr preparedPkSize.toUInt64
   storeU64 regData nonceOffset 0
-  log "lean-pqc: falcon pk registered"
+  pubkeyCopy (regData + boundVaultOffset) (AccountView.keyPtr vault)
+  storeU32 vaultData vaultMagicOffset magicVault
+  pubkeyCopy (vaultData + vaultRegistryOffset) (AccountView.keyPtr registry)
+  log "lean-pqc: falcon pk & vault bound"
 
-@[inline] def processVerify (authority registry vault destRaw : AccountView) (ix : LeanSVM.ByteSlice)
-    (progId : Ptr) : SolanaM Unit := do
+/-- Shared authorization, two-way vault binding, and account aliasing guard for verify paths.
+    Returns `(dest, nonce)` on success. -/
+@[inline] def validateVerifyAccounts (authority registry vault destRaw : AccountView)
+    (progId : Ptr) : SolanaM (AccountView × UInt64) := do
   AccountView.requireNonDup authority Err.invalidAccountData
   AccountView.requireNonDup registry Err.invalidAccountData
   AccountView.requireNonDup vault Err.invalidAccountData
@@ -89,59 +132,98 @@ def signedMsgSize : UInt64 := 144  -- progId(32) + registry(32) + nonce(8) + amo
   let regLen ← AccountView.dataLen registry
   SolanaM.require (regLen == registryDataSize.toUInt64) Err.invalidAccountData
   let regData := AccountView.dataPtr registry
-  -- Discriminator check
+  -- Registry discriminator & authority check
   let magic ← loadU32 regData magicOffset
   SolanaM.require (magic == magicRegistry) Err.invalidAccountData
   let authOk ← pubkeyEq (regData + authorityOffset) (AccountView.keyPtr authority)
   SolanaM.require authOk Err.illegalOwner
+  -- Vault ownership, size, discriminator, and strict two-way binding to registry
   let vaultW ← AccountView.isWritable vault
   SolanaM.require vaultW Err.invalidAccountData
   let vaultOwned ← pubkeyEq (AccountView.ownerPtr vault) progId
   SolanaM.require vaultOwned Err.illegalOwner
+  let vaultLen ← AccountView.dataLen vault
+  SolanaM.require (vaultLen == vaultDataSize.toUInt64) Err.invalidAccountData
+  let vaultData := AccountView.dataPtr vault
+  let vaultMagic ← loadU32 vaultData vaultMagicOffset
+  SolanaM.require (vaultMagic == magicVault) Err.invalidAccountData
+  let regVaultOk ← pubkeyEq (regData + boundVaultOffset) (AccountView.keyPtr vault)
+  SolanaM.require regVaultOk Err.illegalOwner
+  let vaultRegOk ← pubkeyEq (vaultData + vaultRegistryOffset) (AccountView.keyPtr registry)
+  SolanaM.require vaultRegOk Err.illegalOwner
+  -- Destination writability and anti-aliasing checks
   let destW ← AccountView.isWritable dest
   SolanaM.require destW Err.invalidAccountData
   let sameAcc ← pubkeyEq (AccountView.keyPtr vault) (AccountView.keyPtr dest)
   SolanaM.require (!sameAcc) Err.invalidArgument
-  -- Prevent aliasing: registry must not be vault or dest
   let regIsVault ← pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr vault)
   SolanaM.require (!regIsVault) Err.invalidArgument
   let regIsDest ← pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr dest)
   SolanaM.require (!regIsDest) Err.invalidArgument
-  SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
-  let amount ← loadU64 ix.ptr 1
-  SolanaM.require (amount > 0) Err.invalidArgument
-  let saltPtr := ix.ptr + 9
-  let s1Coeff := ix.ptr + 49
-  -- Read nonce before increment
   let nonce ← loadU64 regData nonceOffset
-  -- Build domain-separated message on-chain (144 bytes):
-  -- progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)
-  let msgBuf ← stackAlloc 144
+  SolanaM.pure (dest, nonce)
+
+@[inline] def buildDomainMsg144 (msgBuf progId : Ptr) (registry vault dest : AccountView)
+    (nonce amount : UInt64) : SolanaM Unit := do
   pubkeyCopy msgBuf progId
   pubkeyCopy (msgBuf + 32) (AccountView.keyPtr registry)
   storeU64 msgBuf 64 nonce
   storeU64 msgBuf 72 amount
   pubkeyCopy (msgBuf + 80) (AccountView.keyPtr vault)
   pubkeyCopy (msgBuf + 112) (AccountView.keyPtr dest)
-  -- Falcon-512 verification over domain-separated message
+
+@[inline] def processVerify (authority registry vault destRaw : AccountView) (ix : LeanSVM.ByteSlice)
+    (progId : Ptr) : SolanaM Unit := do
+  let (dest, nonce) ← validateVerifyAccounts authority registry vault destRaw progId
+  SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
+  let amount ← loadU64 ix.ptr 1
+  SolanaM.require (amount > 0) Err.invalidArgument
+  let saltPtr := ix.ptr + 9
+  let s1Coeff := ix.ptr + 49
+  let msgBuf ← stackAlloc 144
+  buildDomainMsg144 msgBuf progId registry vault dest nonce amount
+  let regData := AccountView.dataPtr registry
   let hNttScaled := regData + pkOffset
   let valid ← falconVerifyCoeff144 hNttScaled s1Coeff saltPtr msgBuf
   SolanaM.require valid Err.invalidArgument
-  -- Increment nonce (anti-replay)
   let newNonce ← checkedAdd64 nonce 1
   storeU64 regData nonceOffset newNonce
-  -- Transfer lamports
   transferLamports vault dest amount
   log "lean-pqc: falcon-512 verified, transfer ok"
+
+@[inline] def processVerifyCompressed (authority registry vault destRaw : AccountView)
+    (ix : LeanSVM.ByteSlice) (progId : Ptr) : SolanaM Unit := do
+  let (dest, nonce) ← validateVerifyAccounts authority registry vault destRaw progId
+  SolanaM.require (ix.len >= verifyCompressedMinSize.toUInt64) Err.invalidInstructionData
+  SolanaM.require (ix.len <= verifyCompressedMaxSize.toUInt64) Err.invalidInstructionData
+  let amount ← loadU64 ix.ptr 1
+  SolanaM.require (amount > 0) Err.invalidArgument
+  let hdr ← loadU8 ix.ptr 9
+  SolanaM.require (hdr == falconSigHeader) Err.invalidInstructionData
+  let saltPtr := ix.ptr + 10
+  let compPtr := ix.ptr + 50
+  let compLen := ix.len - 50
+  let msgBuf ← stackAlloc 144
+  buildDomainMsg144 msgBuf progId registry vault dest nonce amount
+  let regData := AccountView.dataPtr registry
+  let hNttScaled := regData + pkOffset
+  let valid ← falconVerifyCompressed144 hNttScaled saltPtr compPtr compLen msgBuf
+  SolanaM.require valid Err.invalidArgument
+  let newNonce ← checkedAdd64 nonce 1
+  storeU64 regData nonceOffset newNonce
+  transferLamports vault dest amount
+  log "lean-pqc: falcon-512 compressed verified, transfer ok"
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (authority, registry, vault, dest, ix, progId) ← Input.parse4 input
   SolanaM.require (ix.len >= 1) Err.invalidInstructionData
   let tag ← loadU8 ix.ptr
   if tag == 0 then
-    processRegister authority registry ix progId
+    processRegister authority registry vault ix progId
   else if tag == 1 then
     processVerify authority registry vault dest ix progId
+  else if tag == 2 then
+    processVerifyCompressed authority registry vault dest ix progId
   else
     SolanaM.fail Err.invalidInstructionData
 
@@ -178,34 +260,67 @@ theorem falconRegistry_transfer_conserves_lamports
 
 /-- Register rejects unsigned authority without mutating state. -/
 theorem falconRegistry_register_rejects_unsigned
-    (authority registry : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (authority registry vault : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
     (hndA : s.readU8 authority = ABI.nonDupMarker)
     (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
     (hUnsig : s.readU8 (authority + ABI.accIsSignerOffset) = 0) :
-    SolanaM.runEntry (processRegister authority registry ix progId) s =
+    SolanaM.runEntry (processRegister authority registry vault ix progId) s =
       (Err.missingRequiredSignature, s) := by
   unfold SolanaM.runEntry processRegister AccountView.requireNonDup AccountView.isSigner
   unfold SolanaM.require SolanaM.fail rawLoadU8
-  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, hndA, hndR, hUnsig]
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, hndA, hndR, hndV, hUnsig]
 
 /-- Register rejects re-initialization of an already-initialized registry (prevents Ed25519 key hijack). -/
 theorem falconRegistry_register_rejects_reinit
-    (authority registry : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (authority registry vault : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
     (hndA : s.readU8 authority = ABI.nonDupMarker)
     (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
     (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
-    (hWrt : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
-    (hOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
-    (hLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hNeq : pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr vault) s = .ok false s)
     (hIx : ix.len ≥ registerIxDataSize.toUInt64)
-    (hMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) ≠ 0) :
-    SolanaM.runEntry (processRegister authority registry ix progId) s =
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) ≠ 0) :
+    SolanaM.runEntry (processRegister authority registry vault ix progId) s =
       (Err.accountAlreadyInitialized, s) := by
   unfold SolanaM.runEntry processRegister AccountView.requireNonDup AccountView.isSigner
   unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
   unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
   simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
-        hndA, hndR, hSig, hWrt, hOwn, hLen, hIx, hMagic]
+        hndA, hndR, hndV, hSig, hRegW, hRegOwn, hRegLen,
+        hVaultW, hVaultOwn, hVaultLen, hNeq, hIx, hRegMagic]
+
+/-- Register rejects binding an already-initialized vault (prevents cross-registry vault hijacking). -/
+theorem falconRegistry_register_rejects_bound_vault
+    (authority registry vault : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hNeq : pubkeyEq (AccountView.keyPtr registry) (AccountView.keyPtr vault) s = .ok false s)
+    (hIx : ix.len ≥ registerIxDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = 0)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) ≠ 0) :
+    SolanaM.runEntry (processRegister authority registry vault ix progId) s =
+      (Err.accountAlreadyInitialized, s) := by
+  unfold SolanaM.runEntry processRegister AccountView.requireNonDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hSig, hRegW, hRegOwn, hRegLen,
+        hVaultW, hVaultOwn, hVaultLen, hNeq, hIx, hRegMagic, hVaultMagic]
 
 /-- Verify rejects unsigned authority without mutating state. -/
 theorem falconRegistry_verify_rejects_unsigned
@@ -217,11 +332,12 @@ theorem falconRegistry_verify_rejects_unsigned
     (hUnsig : s.readU8 (authority + ABI.accIsSignerOffset) = 0) :
     SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
       (Err.missingRequiredSignature, s) := by
-  unfold SolanaM.runEntry processVerify AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold SolanaM.runEntry processVerify validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
   unfold SolanaM.require SolanaM.fail rawLoadU8
   simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, hndA, hndR, hndV, hndD, hUnsig]
 
-/-- Verify rejects uninitialized or tombstoned registry accounts (magic != FALN). -/
+/-- Verify rejects uninitialized registry accounts (magic != FALN). -/
 theorem falconRegistry_verify_rejects_bad_magic
     (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
     (hndA : s.readU8 authority = ABI.nonDupMarker)
@@ -235,10 +351,150 @@ theorem falconRegistry_verify_rejects_bad_magic
     (hBadMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) ≠ magicRegistry) :
     SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
       (Err.invalidAccountData, s) := by
-  unfold SolanaM.runEntry processVerify AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold SolanaM.runEntry processVerify validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
   unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
   unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
   simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
         hndA, hndR, hndV, hndD, hSig, hWrt, hOwn, hLen, hBadMagic]
+
+/-- Verify rejects an uninitialized vault account (magic != VALT) without mutating state. -/
+theorem falconRegistry_verify_rejects_unbound_vault
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hBadVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) ≠ magicVault) :
+    SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
+      (Err.invalidAccountData, s) := by
+  unfold SolanaM.runEntry processVerify validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hBadVaultMagic]
+
+/-- Verify rejects draining a foreign vault whose pubkey does not match registry.vault (prevents cross-vault drain). -/
+theorem falconRegistry_verify_rejects_foreign_vault_on_registry
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) = magicVault)
+    (hMismatch : pubkeyEq (registry + ABI.accDataOffset + boundVaultOffset) (AccountView.keyPtr vault) s = .ok false s) :
+    SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
+      (Err.illegalOwner, s) := by
+  unfold SolanaM.runEntry processVerify validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hVaultMagic, hMismatch]
+
+/-- Verify rejects draining a vault whose stored vault.registry does not match registry.key (mutual binding check). -/
+theorem falconRegistry_verify_rejects_foreign_registry_on_vault
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) = magicVault)
+    (hRegVault : pubkeyEq (registry + ABI.accDataOffset + boundVaultOffset) (AccountView.keyPtr vault) s = .ok true s)
+    (hVaultRegMismatch : pubkeyEq (vault + ABI.accDataOffset + vaultRegistryOffset) (AccountView.keyPtr registry) s = .ok false s) :
+    SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
+      (Err.illegalOwner, s) := by
+  unfold SolanaM.runEntry processVerify validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hVaultMagic, hRegVault, hVaultRegMismatch]
+
+/-- VerifyCompressed shares the exact same foreign-vault rejection invariant without mutating state. -/
+theorem falconRegistry_verifyCompressed_rejects_foreign_vault
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) = magicVault)
+    (hMismatch : pubkeyEq (registry + ABI.accDataOffset + boundVaultOffset) (AccountView.keyPtr vault) s = .ok false s) :
+    SolanaM.runEntry (processVerifyCompressed authority registry vault dest ix progId) s =
+      (Err.illegalOwner, s) := by
+  unfold SolanaM.runEntry processVerifyCompressed validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hVaultMagic, hMismatch]
+
+/-- Verify rejects zero-amount transfers without mutating state. -/
+theorem falconRegistry_verify_rejects_zero_amount
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hVal : validateVerifyAccounts authority registry vault dest progId s = .ok (dest, s.readU64 (registry + ABI.accDataOffset + nonceOffset)) s)
+    (hIx : ix.len ≥ verifyIxDataSize.toUInt64)
+    (hZero : s.readU64 (ix.ptr + 1) = 0) :
+    SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
+      (Err.invalidArgument, s) := by
+  unfold SolanaM.runEntry processVerify loadU64 rawLoadU64 SolanaM.require SolanaM.fail
+  simp [Bind.bind, SolanaM.bind, SolanaM.pure, hVal, hIx, hZero]
+
+/-- Verify never increments nonce or transfers lamports when Falcon-512 verification returns false. -/
+theorem falconRegistry_verify_rejects_invalid_sig
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr)
+    (s s1 s2 : SvmState) (nonce amount : UInt64) (msgBuf : Ptr)
+    (hVal : validateVerifyAccounts authority registry vault dest progId s = .ok (dest, nonce) s)
+    (hIx : ix.len ≥ verifyIxDataSize.toUInt64)
+    (hAmt : s.readU64 (ix.ptr + 1) = amount)
+    (hPos : amount > 0)
+    (hAlloc : stackAlloc 144 s = .ok msgBuf s1)
+    (hMsg : buildDomainMsg144 msgBuf progId registry vault dest nonce amount s1 = .ok () s2)
+    (hInv : falconVerifyCoeff144 (AccountView.dataPtr registry + pkOffset) (ix.ptr + 49) (ix.ptr + 9) msgBuf s2 = .ok false s2) :
+    SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
+      (Err.invalidArgument, s2) := by
+  unfold SolanaM.runEntry processVerify loadU64 rawLoadU64 SolanaM.require SolanaM.fail
+  simp [Bind.bind, SolanaM.bind, SolanaM.pure, hVal, hIx, hAmt, hPos, hAlloc, hMsg, hInv]
 
 end PqcExamples.FalconRegistry

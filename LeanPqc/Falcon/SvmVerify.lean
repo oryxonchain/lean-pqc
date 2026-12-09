@@ -458,4 +458,153 @@ def falconVerifyCoeff144 (hNttScaled s1Coeff saltPtr msgPtr : Ptr) : SolanaM Boo
       -- 7. Check total squared norm <= betaSq
       SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
 
+/-! ### On-chain FIPS 206 Golomb-Rice Decompression (Falcon-512, k = 7, MSB-first) -/
+
+/-- Verify all remaining unread bytes in `[srcPtr, srcPtr + remBytes)` are zero. -/
+def checkZeroTrailingBytes (srcPtr : Ptr) (remBytes : UInt64) : SolanaM Bool :=
+  if h : remBytes == 0 then SolanaM.pure true
+  else do
+    let b ← loadU8 srcPtr 0
+    if b != 0 then SolanaM.pure false
+    else checkZeroTrailingBytes (srcPtr + 1) (remBytes - 1)
+termination_by remBytes.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Read unary high bits (count of 0 bits terminated by a 1 bit) from a byte-buffered MSB bitstream.
+    Returns `(high, nextSrcPtr, nextRemBytes, nextAcc, nextAccLen)` packed into state buffer `bsPtr`:
+      bsPtr[0]  = srcPtr
+      bsPtr[8]  = remBytes
+      bsPtr[16] = acc
+      bsPtr[24] = accLen
+    Returns `badNormSentinel` if truncated or if `high > 47` (`48 * 128 = 6144 > max valid |s1[i]|`). -/
+def readUnaryHigh (bsPtr : Ptr) (high remFuel : UInt64) : SolanaM UInt64 :=
+  if h : remFuel == 0 then SolanaM.pure badNormSentinel
+  else do
+    let accLen ← loadU64 bsPtr 24
+    if accLen == 0 then do
+      let remBytes ← loadU64 bsPtr 8
+      if remBytes == 0 then SolanaM.pure badNormSentinel
+      else do
+        let srcPtr ← loadU64 bsPtr 0
+        let b ← loadU8 srcPtr 0
+        storeU64 bsPtr 0 (srcPtr + 1)
+        storeU64 bsPtr 8 (remBytes - 1)
+        let acc := b.toUInt64
+        let newLen : UInt64 := 7
+        storeU64 bsPtr 16 acc
+        storeU64 bsPtr 24 newLen
+        if ((acc >>> newLen) &&& 1) == 1 then
+          SolanaM.pure high
+        else
+          readUnaryHigh bsPtr (high + 1) (remFuel - 1)
+    else do
+      let acc ← loadU64 bsPtr 16
+      let newLen := accLen - 1
+      storeU64 bsPtr 24 newLen
+      if ((acc >>> newLen) &&& 1) == 1 then
+        SolanaM.pure high
+      else
+        readUnaryHigh bsPtr (high + 1) (remFuel - 1)
+termination_by remFuel.toNat
+decreasing_by all_goals exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Decompress 512 Golomb-Rice (k=7, MSB-first) Falcon-512 coefficients directly into `outPtr`
+    (reusing `workPoly`) while accumulating `||s1||^2`.
+    Enforces:
+      - No truncated input
+      - No `-0` (sign=1, abs=0 rejected for unique canonical encoding)
+      - `absVal <= 6144` (canonical mod q = 12289, strictly within half-modulus)
+      - Strict zero trailing bits in current byte and all remaining trailing bytes.
+    Returns `||s1||^2` or `badNormSentinel` on any decoding violation. -/
+def decompressS1Loop (bsPtr outPtr : Ptr) (remCoeffs normAcc : UInt64) : SolanaM UInt64 :=
+  if h : remCoeffs == 0 then do
+    -- Verify remaining low bits in `acc` are all zero
+    let accLen ← loadU64 bsPtr 24
+    let acc ← loadU64 bsPtr 16
+    let remMask : UInt64 := if accLen == 0 then 0 else (1 <<< accLen) - 1
+    if (acc &&& remMask) != 0 then
+      SolanaM.pure badNormSentinel
+    else do
+      let srcPtr ← loadU64 bsPtr 0
+      let remBytes ← loadU64 bsPtr 8
+      let tailOk ← checkZeroTrailingBytes srcPtr remBytes
+      if tailOk then SolanaM.pure normAcc
+      else SolanaM.pure badNormSentinel
+  else do
+    -- Ensure at least 8 bits in accumulator for 1 sign bit + 7 low bits
+    let accLen0 ← loadU64 bsPtr 24
+    let mutOk ← if accLen0 < 8 then do
+      let remBytes ← loadU64 bsPtr 8
+      if remBytes == 0 then SolanaM.pure false
+      else do
+        let srcPtr ← loadU64 bsPtr 0
+        let acc0 ← loadU64 bsPtr 16
+        let b ← loadU8 srcPtr 0
+        storeU64 bsPtr 0 (srcPtr + 1)
+        storeU64 bsPtr 8 (remBytes - 1)
+        storeU64 bsPtr 16 ((acc0 <<< 8) ||| b.toUInt64)
+        storeU64 bsPtr 24 (accLen0 + 8)
+        SolanaM.pure true
+    else SolanaM.pure true
+    if !mutOk then SolanaM.pure badNormSentinel
+    else do
+      let acc1 ← loadU64 bsPtr 16
+      let accLen1 ← loadU64 bsPtr 24
+      let newLen := accLen1 - 8
+      storeU64 bsPtr 24 newLen
+      let byte8 := (acc1 >>> newLen) &&& 0xFF
+      let sign := byte8 >>> 7
+      let low := byte8 &&& 0x7F
+      -- High part: unary zeros terminated by 1; bound fuel at 49 so high <= 48
+      let high ← readUnaryHigh bsPtr 0 49
+      if high == badNormSentinel then SolanaM.pure badNormSentinel
+      else do
+        let absVal := (high <<< 7) ||| low
+        if absVal > 6144 || (sign == 1 && absVal == 0) then
+          SolanaM.pure badNormSentinel
+        else do
+          let coeffModQ := if sign == 1 then qVal - absVal else absVal
+          storeU16 outPtr 0 coeffModQ.toUInt16
+          decompressS1Loop bsPtr (outPtr + 2) (remCoeffs - 1) (normAcc + absVal * absVal)
+termination_by remCoeffs.toNat
+decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Verify a FIPS 206 Golomb-Rice compressed Falcon-512 signature on-chain over a 144-byte message.
+    hNttScaled: prepared public key NTT(h) * N_inv mod q (512 x u16 LE, each < q)
+    saltPtr: 40-byte salt
+    compPtr: compressed s1 bitstream (after 0x39 header + 40-byte salt)
+    compLen: byte length of compressed s1 bitstream
+    msgPtr: 144-byte domain-separated message -/
+def falconVerifyCompressed144 (hNttScaled saltPtr compPtr compLen msgPtr : Ptr) : SolanaM Bool := do
+  if compLen == 0 || compLen > 1024 then SolanaM.pure false
+  else do
+    let workPoly ← stackAlloc 1024
+    let bsPtr ← stackAlloc 32
+    storeU64 bsPtr 0 compPtr
+    storeU64 bsPtr 8 compLen
+    storeU64 bsPtr 16 0
+    storeU64 bsPtr 24 0
+    -- 1. Decompress FIPS 206 Golomb-Rice s1 directly into workPoly + compute ||s1||^2
+    let n1 ← decompressS1Loop bsPtr workPoly 512 0
+    if n1 > betaSq then SolanaM.pure false
+    else do
+      -- 2. Full forward NTT in-place on workPoly
+      nttForwardSvm workPoly
+      let st ← stackAlloc 200
+      let cBuf ← stackAlloc 40
+      let bBuf ← stackAlloc 200
+      let cPoly ← stackAlloc 1024
+      -- 3. hashToPoint -> cPoly (word-aligned 144-byte SHAKE-256, fail-closed)
+      let htpOk ← hashToPointSvm144 st cBuf bBuf cPoly saltPtr msgPtr
+      if !htpOk then SolanaM.pure false
+      else do
+        -- 4. s1h_ntt = s1_ntt * (h_ntt * N_inv)
+        pointwiseMulInPlace4 workPoly hNttScaled 128
+        -- 5. Unscaled inverse NTT levels len = 1..128
+        nttInverseTo128 workPoly
+        -- 6. Fused inverse NTT level 256 + s0 = c - s1h + ||s0||^2
+        let n0 ← fusedInv256SubSqNorm cPoly workPoly 64 0
+        -- 7. Check total squared norm <= betaSq
+        SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
+
 end LeanPqc.Falcon.SvmVerify
