@@ -49,7 +49,7 @@ def registerIxDataSize : Nat := 1 + preparedPkSize
     [0]        tag (0x01)
     [1..9]     amount (u64 LE)
     [9..49]    salt (40 bytes, random nonce for SHAKE-256)
-    [49..1073] s1Ntt (1024 bytes, Falcon sig in NTT form)
+    [49..1073] s1Coeff (1024 bytes, Falcon sig s1 in coefficient form)
 
     The signed message is computed ON-CHAIN as:
       msg = nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
@@ -90,7 +90,7 @@ def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
   let amount ← loadU64 ix.ptr 1
   SolanaM.require (amount > 0) Err.invalidArgument
   let saltPtr := ix.ptr + 9
-  let s1Ntt := ix.ptr + 49
+  let s1Coeff := ix.ptr + 49
   -- Read nonce BEFORE increment
   let nonce ← loadU64 regData nonceOffset
   -- Build message on-chain: nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
@@ -101,7 +101,7 @@ def verifyIxDataSize : Nat := 1 + 8 + 40 + 1024  -- 1073 bytes
   memcpy (msgBuf + 48) (AccountView.keyPtr dest) 32
   -- Falcon-512 verification with on-chain message
   let hNtt := regData + pkOffset
-  let valid ← falconVerifyNtt hNtt s1Ntt saltPtr msgBuf 80
+  let valid ← falconVerifyCoeff hNtt s1Coeff saltPtr msgBuf 80
   SolanaM.require valid Err.invalidArgument
   -- Increment nonce (anti-replay)
   let newNonce ← checkedAdd64 nonce 1

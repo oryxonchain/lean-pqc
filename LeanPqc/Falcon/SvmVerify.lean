@@ -2,14 +2,14 @@
   LeanPqc.Falcon.SvmVerify
   Stack-based Falcon-512 on-chain verification for lean-svm.
 
-  All operations use lean-svm stack primitives. No Array, no List, no heap.
-  Nat used ONLY as countdown fuel. All arithmetic is UInt64/UInt16/UInt8.
-
   Pipeline:
-    1. hashToPoint: SHAKE-256 (via KeccakSvm) with rejection sampling
-    2. s1h = s1_ntt * h_ntt (mod q) -- pointwise in NTT domain
-    3. s0 = c - s1h (mod q)
-    4. norm = ||s0||^2 + ||s1||^2 <= beta^2
+    1. hashToPoint: SHAKE-256 rejection sampling -> c (coefficient domain)
+    2. fwdNTT(s1) -> s1_ntt (from coefficient-form s1 input)
+    3. s1h_ntt = s1_ntt * h_ntt (pointwise, NTT domain)
+    4. invNTT(s1h_ntt) -> s1h (coefficient domain)
+    5. s0 = c - s1h
+    6. norm = ||s0||^2 + ||s1||^2 <= beta^2
+    (s1 norm computed directly from coefficient-form input, no second invNTT)
 -/
 import LeanSVM
 import LeanPqc.Hash.KeccakSvm
@@ -24,10 +24,6 @@ namespace LeanPqc.Falcon.SvmVerify
 def qVal : UInt64 := 12289
 def betaSq : UInt64 := 34034726
 def rejectBound : UInt64 := 61445
--- PSI and PSI_INV for negacyclic NTT
-def psiVal : UInt64 := 10302
-def psiInvVal : UInt64 := 8974
--- N_INV = modular inverse of 512 mod q = 12265
 def nInvVal : UInt64 := 12265
 
 /-! ### Coefficient access (u16 in byte buffer) -/
@@ -41,14 +37,12 @@ def nInvVal : UInt64 := 12265
   storeU8 p (i * 2) (v &&& 0xFF).toUInt8
   storeU8 p (i * 2 + 1) ((v >>> 8) &&& 0xFF).toUInt8
 
-/-! ### SHAKE-256 absorb (all-UInt, no .toNat) -/
+/-! ### SHAKE-256 absorb -/
 
-/-- XOR bytes from src into keccak state, up to `count` bytes. -/
 def xorBytesInto (st src : Ptr) (stOff : UInt64) : Nat → SolanaM Unit
   | 0 => SolanaM.pure ()
   | n + 1 => do
     let i := (n).toUInt64
-    -- Only XOR if within rate
     if stOff + i < 136 then do
       let byte ← loadU8 src i
       let laneIdx := (stOff + i) / 8
@@ -58,16 +52,9 @@ def xorBytesInto (st src : Ptr) (stOff : UInt64) : Nat → SolanaM Unit
       storeU64 st (laneIdx * 8) (lane ^^^ mask)
     xorBytesInto st src stOff n
 
-/-- Absorb salt (40 bytes) + msg into SHAKE-256 state with padding.
-    Assumes total input (40 + msgLen) < 136 (single block).
-    For Falcon, salt=40 and msg is typically short (< 96 bytes). -/
 def absorbSingleBlock (st cBuf bBuf saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Unit := do
   memset st 0 200
-  -- XOR salt (40 bytes) at state offset 0
   xorBytesInto st saltPtr 0 40
-  -- XOR msg at state offset 40
-  -- msgLen must be < 96 for single block (40 + msgLen < 136)
-  -- Use Nat countdown bounded by 96 (max msg for single block)
   let rec xorMsgLoop (remaining : Nat) : SolanaM Unit :=
     match remaining with
     | 0 => SolanaM.pure ()
@@ -83,21 +70,17 @@ def absorbSingleBlock (st cBuf bBuf saltPtr msgPtr : Ptr) (msgLen : UInt64) : So
         storeU64 st (laneIdx * 8) (lane ^^^ mask)
       xorMsgLoop r
   xorMsgLoop 96
-  -- SHAKE-256 padding
   let padPos := 40 + msgLen
   let padLane := padPos / 8
   let padByte := padPos % 8
   let lane1 ← loadU64 st (padLane * 8)
   storeU64 st (padLane * 8) (lane1 ^^^ ((0x1F : UInt64) <<< (padByte * 8)))
-  -- Last byte of rate block (byte 135)
-  let lastLane := 135 / 8  -- lane 16
-  let lastByte := 135 % 8  -- byte 7
+  let lastLane := 135 / 8
+  let lastByte := 135 % 8
   let lane2 ← loadU64 st (lastLane * 8)
   storeU64 st (lastLane * 8) (lane2 ^^^ ((0x80 : UInt64) <<< (lastByte * 8)))
-  -- Permute
   keccakF1600 st cBuf bBuf
 
-/-- Read big-endian u16 from keccak state. -/
 @[inline] def readU16BE (st : Ptr) (byteOff : UInt64) : SolanaM UInt64 := do
   let lane1 := byteOff / 8
   let pos1 := byteOff % 8
@@ -109,11 +92,8 @@ def absorbSingleBlock (st cBuf bBuf saltPtr msgPtr : Ptr) (msgLen : UInt64) : So
   let lo := (l2 >>> (pos2 * 8)) &&& 0xFF
   SolanaM.pure (lo ||| (hi <<< 8))
 
-/-- hashToPoint: rejection-sample 512 coefficients from SHAKE-256 XOF.
-    Uses Nat countdown for fuel only. All arithmetic is UInt64. -/
 def hashToPointSvm (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Unit := do
   absorbSingleBlock st cBuf bBuf saltPtr msgPtr msgLen
-  -- Squeeze and rejection-sample
   let rec sample (fuel : Nat) (pos count : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
@@ -132,13 +112,10 @@ def hashToPointSvm (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) (msgLen : UInt64)
           sample f (pos + 2) count
   sample 8192 0 0
 
-/-! ### Standard CT/GS butterfly NTT (matches solana-falcon512) -/
+/-! ### CT/GS butterfly NTT with if/else lookup tables -/
 
-/-- Forward NTT: Cooley-Tukey butterfly, len=N/2 down to len=1.
-    ZETAS[k] = psi^(bitrev9(k)) mod q.
-    Operates in-place on poly buffer (512 u16 coefficients). -/
+/-- Forward NTT: CT butterfly, len=256 down to len=1. -/
 def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
-  -- 9 levels: len = 256, 128, 64, 32, 16, 8, 4, 2, 1
   let rec level (fuel : Nat) (len k : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
@@ -170,12 +147,8 @@ def nttForwardSvm (poly : Ptr) : SolanaM Unit := do
         level f (len / 2) (k * 2)
   level 10 256 1
 
-/-- Inverse NTT: Gentleman-Sande butterfly, len=1 up to len=N/2.
-    INV_ZETAS[k] = psi_inv^(bitrev9(k)) mod q.
-    Includes 1/N scaling at the end. -/
+/-- Inverse NTT: GS butterfly, len=1 up to len=256, then 1/N scale. -/
 def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
-  -- 9 levels: len = 1, 2, 4, 8, 16, 32, 64, 128, 256
-  -- k_base = 512 / (2 * len), ki = k_base + group_index
   let rec level (fuel : Nat) (len : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
@@ -206,7 +179,6 @@ def nttInverseSvm (poly : Ptr) : SolanaM Unit := do
         outer 512 0 0
         level f (len * 2)
   level 10 1
-  -- Scale by N_inv
   let rec scale (fuel : Nat) (i : UInt64) : SolanaM Unit :=
     match fuel with
     | 0 => SolanaM.pure ()
@@ -227,7 +199,6 @@ def pointwiseMul (a b result : Ptr) : Nat → SolanaM Unit
     svC result i ((ai * bi) % qVal)
     pointwiseMul a b result n
 
-/-- Subtract mod q. -/
 def polySub (a b result : Ptr) : Nat → SolanaM Unit
   | 0 => SolanaM.pure ()
   | n + 1 => do
@@ -237,7 +208,6 @@ def polySub (a b result : Ptr) : Nat → SolanaM Unit
     svC result i ((ai + qVal - bi) % qVal)
     polySub a b result n
 
-/-- Squared norm with centering. -/
 def sqNorm (p : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
   | 0 => SolanaM.pure acc
   | n + 1 => do
@@ -248,30 +218,41 @@ def sqNorm (p : Ptr) (acc : UInt64) : Nat → SolanaM UInt64
 
 /-- Verify a Falcon-512 signature on-chain.
     hNtt: prepared public key in NTT form (512 x u16, 1024 bytes, on-chain)
-    s1Ntt: signature s1 in NTT form (512 x u16, 1024 bytes, in IX data)
-    saltPtr: 40-byte salt, msgPtr: message, msgLen: length (<96) -/
-def falconVerifyNtt (hNtt s1Ntt saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
+    s1Coeff: signature s1 in COEFFICIENT form (512 x u16, 1024 bytes, in IX data)
+    saltPtr: 40-byte salt, msgPtr: message, msgLen: length (<96)
+
+    Optimized pipeline (one NTT instead of two):
+    1. hashToPoint -> c (coefficient domain)
+    2. ||s1||^2 from s1Coeff directly (no NTT needed)
+    3. fwdNTT(s1) in-place
+    4. s1h_ntt = s1_ntt * h_ntt (pointwise)
+    5. invNTT(s1h) -> coefficient domain
+    6. s0 = c - s1h
+    7. ||s0||^2
+    8. check ||s0||^2 + ||s1||^2 <= betaSq -/
+def falconVerifyCoeff (hNtt s1Coeff saltPtr msgPtr : Ptr) (msgLen : UInt64) : SolanaM Bool := do
   let st ← stackAlloc 200
   let cBuf ← stackAlloc 40
   let bBuf ← stackAlloc 200
   let cPoly ← stackAlloc 1024
-  let s1hPoly ← stackAlloc 1024
+  let workPoly ← stackAlloc 1024
   memset cPoly 0 1024
-  -- hashToPoint -> c (coefficient domain)
+  -- 1. hashToPoint -> c
   hashToPointSvm st cBuf bBuf cPoly saltPtr msgPtr msgLen
-  -- s1h_ntt = s1_ntt * h_ntt (pointwise, NTT domain)
-  pointwiseMul s1Ntt hNtt s1hPoly 512
-  -- Inverse NTT s1h -> coefficient domain (includes 1/N scaling)
-  nttInverseSvm s1hPoly
-  -- s0 = c - s1h (coefficient domain)
-  polySub cPoly s1hPoly cPoly 512
-  -- ||s0||^2
+  -- 2. ||s1||^2 from coefficient form (no NTT!)
+  let n1 ← sqNorm s1Coeff 0 512
+  -- 3. Copy s1 to work buffer and forward NTT
+  memcpy workPoly s1Coeff 1024
+  nttForwardSvm workPoly
+  -- 4. s1h_ntt = s1_ntt * h_ntt (pointwise, in-place)
+  pointwiseMul workPoly hNtt workPoly 512
+  -- 5. invNTT(s1h) -> coefficient domain
+  nttInverseSvm workPoly
+  -- 6. s0 = c - s1h
+  polySub cPoly workPoly cPoly 512
+  -- 7. ||s0||^2
   let n0 ← sqNorm cPoly 0 512
-  -- ||s1||^2: inverse NTT s1Ntt to get coefficient form
-  -- Reuse cPoly buffer (done with s0 norm)
-  memcpy cPoly s1Ntt 1024
-  nttInverseSvm cPoly
-  let n1 ← sqNorm cPoly 0 512
+  -- 8. check
   SolanaM.pure (n0 + n1 <= betaSq)
 
 end LeanPqc.Falcon.SvmVerify
