@@ -2,7 +2,7 @@
 
 Formally verified post-quantum signature verification for Solana, written in Lean 4 and compiled to certified sBPF v3 via [lean-svm](https://github.com/aeyakovenko/lean-svm) (pinned at `de0effd`).
 
-Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`259` total) is checked strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
+Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`292` total) is checked strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
 
 > Experimental research software. Not externally audited. Do not custody production funds without an independent security audit.
 
@@ -12,20 +12,20 @@ Every Solana wallet today uses Ed25519, which is vulnerable to Shor's algorithm 
 
 Solana Transaction v1 (SIMD-0385, live on mainnet since September 2026) raises the transaction ceiling from 1,232 bytes to 4,096 bytes and removes address lookup tables. `lean-pqc` targets both legacy/v0 transactions and v1 transactions by storing a prepared Falcon-512 public key (`NTT(h) * N_inv mod q`, 1,024 B) in an on-chain registry account and supporting dual wire formats:
 
-- **`0x01 Verify` (1,073 B IX, uncompressed `s1`)**: Minimum-CU fast path for 4,096 B Solana v1 transactions (`173,055 - 182,402 CU`, `1,355 B` v1 TX).
-- **`0x02 VerifyCompressed` (~675 B IX, FIPS 206 Golomb-Rice)**: On-chain Golomb-Rice decompression (`217,275 - 217,589 CU`). Fits inside a standard **legacy/v0 `1,232 B` transaction** (`987 B` live on mainnet) AND allows **2-of-3 or 3-of-5 Falcon-512 multisig thresholds** (such as PQC bunker vaults) inside a single 4,096 B Solana v1 transaction (`957 B` per verify IX).
+- **`0x01 Verify` (1,073 B IX, uncompressed `s1`)**: Minimum-CU fast path for 4,096 B Solana v1 transactions (`164,239 - 173,576 CU`, `1,355 B` v1 TX).
+- **`0x02 VerifyCompressed` (~675 B IX, FIPS 206 Golomb-Rice)**: On-chain 64-bit bit-buffer Golomb-Rice decompression (`194,392 - 203,848 CU`, fitting under Solana's default 200k CU budget on 8-block SHAKE-256). Fits inside a standard **legacy/v0 `1,232 B` transaction** (`~910-987 B` live on mainnet) AND allows **2-of-3 or 3-of-5 Falcon-512 multisig thresholds** (such as PQC bunker vaults) inside a single 4,096 B Solana v1 transaction (`957 B` per verify IX).
 
 ## Falcon Key Registry (`PqcExamples.FalconRegistry` v0.8.0)
 
 `FalconRegistry` is a pure-Lean 4 Solana program implementing an immutable Falcon-512 key registry paired with a two-way bound PQ-gated vault.
 
 - **Mainnet program**: [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp)
-- **Certified sBPF v3 ELF**: `32,336 bytes` (`3,967` instructions, `2,848 bytes` peak stack, `0 bytes` heap allocation)
-- **Compiler certification**: `lean-svm --certify` (lowering certified, `256` SSA optimization steps certified, regalloc/codegen refinement certified; peephole pass skipped)
+- **Certified sBPF v3 ELF**: `37,624 bytes` (`4,628` instructions, `2,856 bytes` peak stack, `0 bytes` heap allocation)
+- **Compiler certification**: `lean-svm --certify` (lowering certified, `204` SSA optimization steps certified, regalloc/codegen refinement certified; peephole pass skipped)
 - **Live mainnet CU**:
   - `0x00 Register`: `3,031 CU` (`1,307 B` v1 TX)
-  - `0x01 Verify` (uncompressed): `173,055 - 182,402 CU` (`1,355 B` v1 TX)
-  - `0x02 VerifyCompressed` (FIPS 206 Golomb-Rice): `217,275 CU` (`987 B` legacy/v0 TX) / `217,589 CU` (`957 B` v1 TX)
+  - `0x01 Verify` (uncompressed): `164,239 - 173,576 CU` (`1,355 B` v1 TX)
+  - `0x02 VerifyCompressed` (FIPS 206 Golomb-Rice): `194,392 - 203,848 CU` (`~910-987 B` legacy/v0 TX / `957 B` v1 TX)
 
 ### Account layout and two-way vault isolation
 
@@ -59,23 +59,23 @@ progId(32) || registry(32) || nonce(8 LE) || amount(8 LE) || vault(32) || dest(3
 
 ### On-chain verification pipeline (`LeanPqc.Falcon.SvmVerify`)
 
-1. Optional FIPS 206 Golomb-Rice decompression (`0x02` only): MSB-first 1-bit sign, 7-bit low, unary high bits, strict `-0` and zero-padding validation directly into the reusable 1,024 B `workPoly` stack buffer.
-2. Fused `s1` pass: rejects non-canonical `s1 >= 12289`, accumulates `||s1||^2`, and executes forward NTT level `len=256` (`z = 10810`).
-3. Word-aligned 144-byte SHAKE-256 `hashToPoint` over zero-spill 6-lane-complemented `keccak-f[1600]` (fail-closed).
-4. Forward CT butterfly NTT (`len=128..1`): compile-time constants for `len=128, 64`, 4x-packed `UInt64` balanced depth-7 twiddle lookup trees (`zetaPack4`), unrolled x4 pointer-stepped 1-CU `mod64` butterflies, and zero-inner-loop `len=2, 1` kernels.
-5. Unrolled x4 pointer-stepped pointwise multiplication with pre-scaled `NTT(h) * N_inv`.
-6. Unscaled GS inverse butterfly NTT (`len=1..128`) with `invZetaPack4` and specialized `len=1, 2` kernels.
+1. Optional 64-bit MSB-aligned FIPS 206 Golomb-Rice decompression (`0x02` only): 6-byte `loadU64` bit-buffer refill, O(1) `clz64Fast` unary high decoding, strict `-0` and zero-padding checks directly into the reusable 1,024 B `workPoly` stack buffer.
+2. Fused `s1` pass (`0x01`): rejects non-canonical `s1 >= 12289`, accumulates `||s1||^2`, and executes forward NTT level `len=256` (`z = 10810`).
+3. Word-aligned 144-byte SHAKE-256 `hashToPoint` over zero-spill 6-lane-complemented `keccak-f[1600]` with 64-bit SWAR 4x-u16 rejection sampling (17 `loadU64` lanes/block, fail-closed).
+4. Merged Radix-4 forward NTT (`len=128+64`, `32+16`, `8+4`) with compile-time immediate strides and kernel-proved lazy reduction.
+5. 5-layer fused NTT core (`fusedNttCore4`): single 64-bit `loadU64`/`storeU64` pass executing forward `len=2` + forward `len=1` + pointwise multiply with pre-scaled `NTT(h) * N_inv` + inverse `len=1` + inverse `len=2` in registers.
+6. Merged Radix-4 unscaled inverse NTT (`len=4+8`, `16+32`, `64+128`) with kernel-proved lazy `u0 + 2*q - u2` reduction.
 7. Fused final inverse NTT level `len=256` (`z = 1479`) + `s0 = c - s1*h` + `||s0||^2` norm check against `beta^2 = 34034726`.
 
 ## Proof scope and TCB
 
 We separate what is proved in the Lean 4 kernel from what sits in the Trusted Computing Base (TCB):
 
-- **Proved in Lean 4 (`259` theorems, strictly `[propext, Classical.choice, Quot.sound]`)**:
+- **Proved in Lean 4 (`292` theorems, strictly `[propext, Classical.choice, Quot.sound]`)**:
   - `FalconRegistry` contract invariants (11 theorems): lamport conservation, signer enforcement, init-only immutability on both registry and vault, two-way cross-vault isolation (rejecting unbound vaults, foreign vaults on registry, and foreign registries on vault for both `0x01` and `0x02`), bad-magic rejection, zero-amount rejection, and invalid-signature rejection.
-  - `SvmVerify` algebraic invariants: exact `centerSq` centered-norm equivalence, canonical range preservation (`< 12289`) across forward CT butterflies, inverse GS butterflies, and Golomb-Rice signed-to-mod-`q` reconstruction.
+  - `SvmVerify` algebraic invariants (7 theorems): exact `centerSq` centered-norm equivalence, exact `UInt64` equivalence of lazy Radix-4 forward and inverse butterflies to two sequential canonical radix-2 NTT layers (proving zero overflow and zero underflow), exact lazy pointwise multiplication equivalence in `fusedCoreBlock`, canonical range preservation (`< 12289`), and Golomb-Rice canonical reconstruction.
   - Pure reference schemes: Lamport and WOTS+ `verify_sign_correct` / `verify_element_correct`, `hashIter_compose` / `hashIter_split`, pure-kernel primality proof `MlDsa.q_is_prime` (`q = 8380417`), and NTT modulus conditions `q % (2*n) = 1`.
-- **Certified by `lean-svm --certify`**: lowering, all 256 SSA optimization steps, and regalloc/codegen refinement on the exact emitted sBPF v3 instructions (the unverified peephole pass is skipped).
+- **Certified by `lean-svm --certify`**: lowering, all 204 SSA optimization steps, and regalloc/codegen refinement on the exact emitted sBPF v3 instructions (the unverified peephole pass is skipped).
 - **TCB (not formally proved)**: `lean-svm`'s `SBPF.emitElf` serializer, `Lower.lean`'s LCNF extraction (same TCB as `percolator-lean`), the Lean 4 kernel, and Solana Agave's sBPF v3 runtime/verifier.
 - **Ongoing work**: End-to-end refinement proof showing `SvmVerify.falconVerify144` / `falconVerifyCompressed144` are equivalent to the pure FIPS 206 specification `Falcon.verify`.
 
