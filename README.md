@@ -2,11 +2,11 @@
 
 Formally verified post-quantum signature verification for Solana, written in Lean 4 and compiled to certified sBPF v3 via [lean-svm](https://github.com/aeyakovenko/lean-svm) (pinned at `de0effd`).
 
-Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`330+` total) is checked strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
+Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`346` kernel-checked declarations) is verified strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
 
 > Experimental research software. Not externally audited. Do not custody production funds without an independent security audit.
 
-## Why Solana v1 + on-chain Falcon-512
+## Why on-chain Falcon-512 and scaled SPHINCS+/XMSS
 
 Every Solana wallet today uses Ed25519, which is vulnerable to Shor's algorithm on a cryptographically relevant quantum computer. Post-quantum signatures are much larger than Ed25519's 64 bytes: ML-DSA-65 is 3,309 bytes, and Falcon-512 (FIPS 206) is ~666 bytes compressed (1,024 bytes uncompressed `s1`).
 
@@ -82,26 +82,36 @@ progId(32) || registry(32) || nonce(8 LE) || amount(8 LE) || vault(32) || dest(3
 
 `SphincsRegistry` is a pure-Lean 4, zero-lattice-assumption hash-based post-quantum key registry and two-way bound vault using Solana's native `sol_sha256` syscall (`LeanSVM.sha256`) with FIPS 205 SHA2 tweakable hashing (`T_l` + `ADRS^c`):
 
-- **Mainnet program**: [`GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV`](https://solscan.io/account/GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV)
+- **Mainnet program**: [`GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV`](https://solscan.io/account/GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV) ([OtterSec `is_verified: true`](https://verify.osec.io/status/GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV), Anchor v0.30 IDL + `security.json` on-chain)
 - **Certified sBPF v3 ELF**: `19,920 bytes` (`2,400` instructions, `1,040 bytes` peak stack, `0 bytes` heap allocation, `lean-svm --certify` 101 verified opt steps)
 - **Tier 1 (Hot Spend Key, Nonce-Bound XMSS, `h` in `{8, 12, 16}`)**:
   - `h=16` (`65,536` leaves = 64k spends): **`816 B` sig**, **`50,904 CU`** live on mainnet in a **`1,095 B` single legacy TX** (no `ComputeBudget`).
   - Final leaf (`2^h - 1`, e.g. `65,535`) is strictly reserved on-chain for **`0x02 RotateByLeaf`** (`58,019 CU`, `1,057 B` legacy TX) so automated bots can never exhaust their last leaf on a spend and lose single-TX self-rotation.
 - **Tier 2 (Cold Recovery & Asset Storage Key, Stateless `SLH-DSA-128-q64`)**:
   - Scaled FIPS 205 SPHINCS+ (`n=16, w=16, d=1, h=8, k=11, a=13`, `3,168 B` sig, 132.7-bit PQ up to `64` stateless uses strictly enforced on-chain via `recovery_nonce < 64`).
-  - Permissionless relayable (no hot Ed25519 signer required): **`0x04 RotateByRecoveryStaged`** (`79,075 CU` live on mainnet) rotates both `spend_pk` and `authority`; **`0x06 RecoverTransferStaged`** (`79,195 CU` live on mainnet) authorizes direct cold vault transfers. Single-TX Solana v1 inline paths (`0x05`, `0x07`) are also compiled into the same `19.9 KB` binary.
+  - Permissionless relayable (no hot Ed25519 signer required): **`0x04 RotateByRecoveryStaged`** (`79,075 CU` live on mainnet) rotates both `spend_pk` and `authority`; **`0x06 RecoverTransferStaged`** (`79,195 CU` live on mainnet) authorizes direct cold vault transfers. Single-TX Solana v1 inline paths (`0x05` at `78.9k CU`, `0x07` at `91.3k CU`) are compiled into the same `19.9 KB` binary.
+
+| Tag | Name | Sig / Mode | Live Mainnet CU |
+|---|---|---|---|
+| `0x00` | `Register` | Init-only two-way bind `SPHX (160 B) <-> VALT (36 B)` | `378 CU` (`305 B` TX) |
+| `0x01` | `SpendXmss` | `688 B` (`h=8`), `752 B` (`h=12`), `816 B` (`h=16`, 64k spends) | `46,727 - 55,799 CU` (`967 - 1,095 B` legacy TX) |
+| `0x02` | `RotateByLeaf` | Next unused XMSS leaf (including reserved leaf `2^h - 1`) | `58,019 CU` (`1,057 B` legacy TX) |
+| `0x03` | `StageSig` | Contiguous chunks into bound `3,240 B` `SBUF` account | `~1,513 CU` total (4 chunks) |
+| `0x04` / `0x05` | `RotateByRecovery` | Stateless `SLH-DSA-128-q64` (`3,168 B` staged / v1 inline) | `79,075 CU` (permissionless) |
+| `0x06` / `0x07` | `RecoverTransfer` | Stateless `SLH-DSA-128-q64` (`3,168 B` staged / v1 inline) | `79,195 CU` (permissionless) |
 
 ## Proof scope and TCB
 
 We separate what is proved in the Lean 4 kernel from what sits in the Trusted Computing Base (TCB):
 
-- **Proved in Lean 4 (`306` theorems, strictly `[propext, Classical.choice, Quot.sound]`)**:
-  - `FalconRegistry` contract invariants (14 theorems): lamport conservation, signer enforcement, init-only immutability on both registry and vault, two-way cross-vault isolation (rejecting unbound vaults, foreign vaults on registry, and foreign registries on vault across `0x01`, `0x02`, `0x03`, and `0x04`), bad-magic rejection, zero-amount rejection, and invalid-signature rejection.
-  - `SvmVerify` algebraic invariants (8 theorems): exact `centerSq` centered-norm equivalence, exact `UInt64` equivalence of lazy Radix-4 forward and inverse butterflies to two sequential canonical radix-2 NTT layers (proving zero overflow and zero underflow), exact lazy pointwise multiplication equivalence in `fusedCoreBlock`, exact lazy `fusedInv256Lane` subtraction equivalence, canonical range preservation (`< 12289`), and Golomb-Rice canonical reconstruction.
-  - Pure reference schemes: Lamport and WOTS+ `verify_sign_correct` / `verify_element_correct`, `hashIter_compose` / `hashIter_split`, pure-kernel primality proof `MlDsa.q_is_prime` (`q = 8380417`), and NTT modulus conditions `q % (2*n) = 1`.
-- **Certified by `lean-svm --certify`**: lowering, all 242 SSA optimization steps, and regalloc/codegen refinement on the exact emitted sBPF v3 instructions (the unverified peephole pass is skipped).
+- **Proved in Lean 4 (`346` kernel theorems, strictly `[propext, Classical.choice, Quot.sound]`)**:
+  - `FalconRegistry` contract invariants (15 theorems): lamport conservation, signer enforcement, init-only immutability on both registry and vault, two-way cross-vault isolation across `0x01`..`0x04`, bad-magic rejection, zero-amount rejection, and invalid-signature rejection.
+  - `SphincsRegistry` contract invariants (12 theorems): lamport conservation, init-only anti-hijack on registry and vault, invalid spend-height rejection, reserved final rotation leaf lock (`spend_nonce < 2^h - 1`), exhausted-tree rejection, `recovery_nonce < 64` stateless FORS cap enforcement on both `0x04` and `0x06`, zero-amount rejection, and out-of-bounds `StageSig` rejection.
+  - `Falcon.SvmVerify` algebraic invariants (8 theorems): exact `centerSq` centered-norm equivalence, exact `UInt64` equivalence of lazy Radix-4 forward/inverse butterflies, exact lazy pointwise multiplication in `fusedCoreBlock`, exact lazy `fusedInv256Lane` subtraction, canonical range preservation (`< 12289`), and Golomb-Rice canonical reconstruction.
+  - Pure reference schemes: `Sphincs.Proofs` (21 theorems including `wotsChain_add` composition, `wotsChain_sign_verify_complete`, `adrs_compress_size`, `wotsBaseW_size`, and XMSS/`SLH-DSA-128-q64` size/cap bounds), Lamport and WOTS+ `verify_sign_correct`, `MlDsa.q_is_prime`, and NTT modulus conditions.
+- **Certified by `lean-svm --certify`**: lowering, all SSA optimization steps (`242` on `FalconRegistry`, `101` on `SphincsRegistry`), and regalloc/codegen refinement on the exact emitted sBPF v3 instructions (the unverified peephole pass is skipped).
 - **TCB (not formally proved)**: `lean-svm`'s `SBPF.emitElf` serializer, `Lower.lean`'s LCNF extraction (same TCB as `percolator-lean`), the Lean 4 kernel, and Solana Agave's sBPF v3 runtime/verifier.
-- **Ongoing work**: End-to-end refinement proof showing `SvmVerify.falconVerify144` / `falconVerifyCompressed144` are equivalent to the pure FIPS 206 specification `Falcon.verify`.
+- **Ongoing work**: End-to-end refinement proofs connecting `Falcon.SvmVerify` and `Sphincs.SvmVerify` directly to pure `Falcon.verify` and `Sphincs.verify`.
 
 ## Scheme status
 
@@ -167,20 +177,30 @@ const verifySolCompressedIx = buildRegistryVerifySolFalconCompressedIx({
   programId, authority, registryPda, vault, dest,
   amount, compressedSig: solCompressedSig,
 });
+
+// SphincsRegistry: hot XMSS spend + cold stateless SLH-DSA-128-q64 recovery
+import { sphincs } from "lean-pqc";
+const spendKp = sphincs.xmssKeygen(8);           // 8, 12, or 16 (64k spends)
+const recoveryKp = sphincs.sphincsQ64Keygen();   // 132.7-bit stateless recovery
+const spendSig = sphincs.xmssSign(spendKp, 0, transferMsg);
+const spendData = sphincs.encodeSpendXmssIx(amount, spendSig);
 ```
 
 61 tests, 0 failures (including dense negacyclic NTT convolution against schoolbook multiplication, pre-folded `N_inv` unscaled inverse NTT, FIPS 206 Golomb-Rice encoding/decoding, `hashToPointKeccakCtr` SolFalcon XOF, `FalconRegistry` `0x00`..`0x04` builders, `SphincsRegistry` XMSS `h=8`/`h=12`/`h=16` + stateless `SLH-DSA-128-q64` sign/verify/instruction builders, and Lean `#eval` cross-verification).
 
 ## Verified builds
 
-Reproducible on-chain verification uses [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify), which wraps `cargo-build-sbf` inside Docker (`ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-5`) to run `lake exe lean-svm build ... --certify` for both `falcon_registry` and `sphincs_registry` so `solana-verify` and OtterSec can verify pure-Lean sBPF binaries on Solscan.
+Reproducible on-chain verification uses [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify) (`v0.3.1` / `ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-5`), wrapping `cargo-build-sbf` inside Docker to run `lake exe lean-svm build ... --certify` across this multi-program workspace:
+
+- `falcon_registry` (`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`): OtterSec [`is_verified: true`](https://verify.osec.io/status/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) (`6699ed80...`)
+- `sphincs_registry` (`GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV`): OtterSec [`is_verified: true`](https://verify.osec.io/status/GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV) (`364cdacc...`)
 
 ## Roadmap
 
 1. 2-of-3 / k-of-n Falcon-512 PQC bunker multisig and stake-lockup custodian over compressed v1 transactions
-2. Full end-to-end refinement proof connecting `SvmVerify` to pure `Falcon.verify`
-3. Static `.rodata` byte-table intrinsic for `lean-svm` to further reduce binary size and CU
-4. ML-DSA-65 7-layer NTT e2e verification and SPHINCS+-128f NIST vector validation
+2. Full end-to-end refinement proofs connecting `Falcon.SvmVerify` and `Sphincs.SvmVerify` to pure specs
+3. Upstream `lean-svm` register allocation (`#46`) and static `.rodata` table (`#47`) optimizations to cut Falcon CU further
+4. ML-DSA-65 7-layer NTT e2e verification
 
 ## Building
 
