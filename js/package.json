@@ -1,12 +1,12 @@
 {
   "name": "lean-pqc",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Post-quantum signature key generation, signing, and verification for Solana",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts test/solana.test.ts test/falcon.test.ts test/registry.test.ts test/falcon-encoding.test.ts",
+    "test": "npx tsx --test test/roundtrip.test.ts test/cross-verify.test.ts test/solana.test.ts test/falcon.test.ts test/registry.test.ts test/falcon-encoding.test.ts test/sphincs.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [

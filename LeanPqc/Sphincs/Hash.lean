@@ -46,7 +46,29 @@ def ADRS.setLayer (a : ADRS) (layer : Nat) : ADRS :=
   { bytes := a.bytes.setIfInBounds 0 0 |>.setIfInBounds 1 0
       |>.setIfInBounds 2 0 |>.setIfInBounds 3 layer.toUInt8 }
 
-/-- Set the type field (bytes 16..19). -/
+/-- Set the tree address (bytes 4..15, big-endian 96-bit; low 64 bits at bytes 8..15). -/
+def ADRS.setTreeAddr (a : ADRS) (tree : Nat) : ADRS :=
+  { bytes := a.bytes
+      |>.setIfInBounds 4 0 |>.setIfInBounds 5 0
+      |>.setIfInBounds 6 0 |>.setIfInBounds 7 0
+      |>.setIfInBounds 8 (tree >>> 56).toUInt8
+      |>.setIfInBounds 9 (tree >>> 48).toUInt8
+      |>.setIfInBounds 10 (tree >>> 40).toUInt8
+      |>.setIfInBounds 11 (tree >>> 32).toUInt8
+      |>.setIfInBounds 12 (tree >>> 24).toUInt8
+      |>.setIfInBounds 13 (tree >>> 16).toUInt8
+      |>.setIfInBounds 14 (tree >>> 8).toUInt8
+      |>.setIfInBounds 15 tree.toUInt8 }
+
+/-- Set the type field (bytes 16..19). Per FIPS 205 Section 4.2, setting type clears trailing bytes 20..31. -/
+def ADRS.setTypeAndClear (a : ADRS) (ty : UInt8) : ADRS :=
+  { bytes := a.bytes.setIfInBounds 16 0 |>.setIfInBounds 17 0
+      |>.setIfInBounds 18 0 |>.setIfInBounds 19 ty
+      |>.setIfInBounds 20 0 |>.setIfInBounds 21 0 |>.setIfInBounds 22 0 |>.setIfInBounds 23 0
+      |>.setIfInBounds 24 0 |>.setIfInBounds 25 0 |>.setIfInBounds 26 0 |>.setIfInBounds 27 0
+      |>.setIfInBounds 28 0 |>.setIfInBounds 29 0 |>.setIfInBounds 30 0 |>.setIfInBounds 31 0 }
+
+/-- Set the type field (bytes 16..19) while preserving trailing bytes (e.g. keyPairAddr). -/
 def ADRS.setType (a : ADRS) (ty : UInt8) : ADRS :=
   { bytes := a.bytes.setIfInBounds 16 0 |>.setIfInBounds 17 0
       |>.setIfInBounds 18 0 |>.setIfInBounds 19 ty }
@@ -63,10 +85,12 @@ def ADRS.setTreeIndex (a : ADRS) (idx : Nat) : ADRS :=
       |>.setIfInBounds 30 (idx >>> 8).toUInt8
       |>.setIfInBounds 31 idx.toUInt8 }
 
-/-- Set the key pair address (bytes 20..23). -/
+/-- Set the key pair address (bytes 20..23, big-endian 32-bit). -/
 def ADRS.setKeyPairAddr (a : ADRS) (kp : Nat) : ADRS :=
-  { bytes := a.bytes.setIfInBounds 20 0 |>.setIfInBounds 21 0
-      |>.setIfInBounds 22 0 |>.setIfInBounds 23 kp.toUInt8 }
+  { bytes := a.bytes.setIfInBounds 20 (kp >>> 24).toUInt8
+      |>.setIfInBounds 21 (kp >>> 16).toUInt8
+      |>.setIfInBounds 22 (kp >>> 8).toUInt8
+      |>.setIfInBounds 23 kp.toUInt8 }
 
 /-- Set the chain address (bytes 24..27 for WOTS+). -/
 def ADRS.setChainAddr (a : ADRS) (chain : Nat) : ADRS :=
@@ -114,10 +138,11 @@ def mgf1Sha256 (seed : Array UInt8) (outLen : Nat) : Array UInt8 :=
   ) #[]
   out.extract 0 outLen
 
-/-- Message hash H_msg(R, PK.seed, PK.root, M) per FIPS 205 SHA2-128f:
-    MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || M), m=34). -/
+/-- Message hash H_msg(R, PK.seed, PK.root, M') per FIPS 205 SHA2-128f (pure SLH-DSA empty context: M' = 0x00 || 0x00 || M):
+    MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || 0x00 || 0x00 || M), m=34). -/
 def hmsg (r pkSeed pkRoot msg : Array UInt8) : Array UInt8 :=
-  let inner := sha256 (r ++ pkSeed ++ pkRoot ++ msg)
+  let mPrime := #[0, 0] ++ msg
+  let inner := sha256 (r ++ pkSeed ++ pkRoot ++ mPrime)
   mgf1Sha256 (r ++ pkSeed ++ inner) 34
 
 /-! ### WOTS+ chain (SHA-256 based, internal to SPHINCS+) -/
@@ -143,8 +168,8 @@ def wotsPkFromSig (sig : Array (Array UInt8)) (msgDigest : Array Nat) (pkSeed : 
     let steps := w - 1 - msgDigest.getD i 0
     let adrs' := adrs.setChainAddr i
     wotsChain (sig.getD i #[]) (msgDigest.getD i 0) steps pkSeed adrs'
-  -- Compress: Th(pkSeed, adrs_pk, chains concatenated)
-  let adrs' := adrs.setType adrsWotsPk
+  -- Compress: Th(pkSeed, adrs_pk, chains concatenated) with chain/hash bytes cleared
+  let adrs' := adrs.setType adrsWotsPk |>.setChainAddr 0 |>.setHashAddr 0
   let concat := chains.foldl (· ++ ·) #[]
   th pkSeed adrs' concat
 
@@ -169,10 +194,19 @@ def computeRoot (leaf : Array UInt8) (authPath : Array (Array UInt8)) (leafIdx :
 /-- Verify one FORS tree: compute leaf from secret value, walk auth path to root. -/
 def forsTreeRoot (leafSecret : Array UInt8) (authPath : Array (Array UInt8))
     (treeIdx leafIdx : Nat) (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
-  let adrs' := adrs.setType adrsForsTree |>.setTreeHeight 0 |>.setTreeIndex (treeIdx * (1 <<< forsA) + leafIdx)
-  let leaf := th pkSeed adrs' leafSecret
-  let treeAdrs := adrs.setType adrsForsTree
-  computeRoot leaf authPath leafIdx pkSeed treeAdrs
+  let startIdx := treeIdx * (1 <<< forsA) + leafIdx
+  let adrs0 := adrs.setType adrsForsTree |>.setTreeHeight 0 |>.setTreeIndex startIdx
+  let leaf := th pkSeed adrs0 leafSecret
+  let (root, _) := authPath.foldl (fun (node, lvl) sibling =>
+    let parentIdx := startIdx >>> (lvl + 1)
+    let adrs' := adrs.setType adrsForsTree |>.setTreeHeight (lvl + 1) |>.setTreeIndex parentIdx
+    let parent := if (leafIdx >>> lvl) % 2 == 0 then
+      th pkSeed adrs' (node ++ sibling)
+    else
+      th pkSeed adrs' (sibling ++ node)
+    (parent, lvl + 1)
+  ) (leaf, 0)
+  root
 
 /-- Compute FORS public key from FORS signature.
     Hashes all k tree roots together. -/
@@ -181,22 +215,20 @@ def forsPkFromSig (forsSig : ForsSig) (msgIndices : Array Nat) (pkSeed : Array U
     let (leafSecret, authPath) := forsSig.trees.getD i (#[], #[])
     let leafIdx := msgIndices.getD i 0
     forsTreeRoot leafSecret authPath i leafIdx pkSeed adrs
-  let adrs' := adrs.setType adrsForsRoots
+  let adrs' := adrs.setType adrsForsRoots |>.setTreeHeight 0 |>.setTreeIndex 0
   let concat := roots.foldl (· ++ ·) #[]
   th pkSeed adrs' concat
 
 /-! ### Message digest to FORS indices -/
 
-/-- Extract k FORS tree indices from message digest.
-    Each index is forsA bits (12 bits for 128f). -/
+/-- Extract k FORS tree indices from message digest per FIPS 205 Algorithm 4 (`base_2^b`, big-endian bits). -/
 def msgToForsIndices (digest : Array UInt8) : Array Nat :=
   Array.range forsK |>.map fun i =>
-    let bitOffset := i * forsA
-    let byteIdx := bitOffset / 8
-    let bitIdx := bitOffset % 8
-    let lo := (digest.getD byteIdx 0).toNat
-    let hi := (digest.getD (byteIdx + 1) 0).toNat
-    let raw := (lo >>> bitIdx) ||| (hi <<< (8 - bitIdx))
-    raw % (1 <<< forsA)
+    List.range forsA |>.foldl (fun acc j =>
+      let bitPos := i * forsA + j
+      let b := (digest.getD (bitPos >>> 3) 0).toNat
+      let bit := (b >>> (7 - (bitPos &&& 7))) &&& 1
+      (acc <<< 1) ||| bit
+    ) 0
 
 end LeanPqc.Sphincs

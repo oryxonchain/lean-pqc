@@ -1,7 +1,23 @@
+# Multi-program lean-svm-verify configuration for oryxonchain/lean-pqc
+# Both programs compile from pure Lean 4 via `lean-svm --certify` inside
+# `ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-4`.
+
 [build]
 lean_version = "v4.36.0"
 lean_project = "."
+certify = true
+base_image = "ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-4"
+
+[[program]]
+output_name = "falcon_registry"
 module = "PqcExamples.FalconRegistry"
 entrypoint = "PqcExamples.FalconRegistry.entrypoint"
-output_name = "falcon_registry"
+program_id = "7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp"
+certify = true
+
+[[program]]
+output_name = "sphincs_registry"
+module = "PqcExamples.SphincsRegistry"
+entrypoint = "PqcExamples.SphincsRegistry.entrypoint"
+program_id = "GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV"
 certify = true

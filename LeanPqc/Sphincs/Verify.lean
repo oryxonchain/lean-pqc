@@ -15,25 +15,20 @@ import LeanPqc.Sphincs.Hash
 
 namespace LeanPqc.Sphincs
 
-/-- Extract bits from a byte array starting at a given bit offset. -/
-private def extractBitsFromDigest (data : Array UInt8) (bitOffset numBits : Nat) : Nat :=
-  List.range numBits |>.foldl (fun acc i =>
-    let globalBit := bitOffset + i
-    let byteIdx := globalBit / 8
-    let bitIdx := globalBit % 8
-    let b := (data.getD byteIdx 0).toNat
-    if (b >>> bitIdx) &&& 1 == 1 then acc ||| (1 <<< i)
-    else acc
+/-- Extract tree address and leaf index from the digest per FIPS 205 Section 10.2:
+    mdBytes = ceil(k*a/8) = 25,
+    treeBytes = ceil((h - h')/8) = 8 -> toInt(digest[25..33]) mod 2^63,
+    leafBytes = ceil(h'/8) = 1 -> toInt(digest[33..34]) mod 2^3. -/
+private def bytesToNatBE (data : Array UInt8) (start len : Nat) : Nat :=
+  List.range len |>.foldl (fun acc i =>
+    (acc <<< 8) ||| (data.getD (start + i) 0).toNat
   ) 0
 
-/-- Extract tree address and leaf index from the digest.
-    After mdBytes of message digest, treeBits encode the tree address,
-    then leafBits encode the leaf index. -/
 private def extractTreeLeaf (digest : Array UInt8) (mdBytes treeBits leafBits : Nat) : Nat × Nat :=
-  let treeBitOffset := mdBytes * 8
-  let leafBitOffset := treeBitOffset + treeBits
-  let treeAddr := extractBitsFromDigest digest treeBitOffset treeBits
-  let leafIdx := extractBitsFromDigest digest leafBitOffset leafBits
+  let treeBytes := (treeBits + 7) / 8
+  let leafBytes := (leafBits + 7) / 8
+  let treeAddr := bytesToNatBE digest mdBytes treeBytes % (1 <<< treeBits)
+  let leafIdx := bytesToNatBE digest (mdBytes + treeBytes) leafBytes % (1 <<< leafBits)
   (treeAddr, leafIdx)
 
 /-- Check that FORS signature has the expected structure. -/
@@ -64,11 +59,11 @@ def wotsBaseW (msg : Array UInt8) : Array Nat :=
 def verifyXmssLayer (xmssSig : XmssSig) (msg : Array UInt8) (leafIdx : Nat)
     (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
   let msgBaseW := wotsBaseW msg
-  let adrs' := adrs.setType adrsWotsHash |>.setKeyPairAddr leafIdx
+  let wotsAdrs := adrs.setTypeAndClear adrsWotsHash |>.setKeyPairAddr leafIdx
   -- Compute WOTS+ pk from sig
-  let wotsPk := wotsPkFromSig xmssSig.wotsSig msgBaseW pkSeed adrs'
-  -- Walk the Merkle auth path to compute the root
-  let treeAdrs := adrs.setType adrsTree
+  let wotsPk := wotsPkFromSig xmssSig.wotsSig msgBaseW pkSeed wotsAdrs
+  -- Walk the Merkle auth path to compute the root (type=TREE, keyPairAddr=0)
+  let treeAdrs := adrs.setTypeAndClear adrsTree
   computeRoot wotsPk xmssSig.authPath leafIdx pkSeed treeAdrs
 
 /-- Verify the full hypertree signature.
@@ -77,7 +72,7 @@ def verifyHypertree (htSig : HtSig) (forsRoot : Array UInt8)
     (pkSeed : Array UInt8) (treeAddr : Nat) (leafIdx : Nat) : Array UInt8 :=
   let (root, _, _) := List.range d |>.foldl (fun (msg, tIdx, lIdx) layer =>
     let xmssSig := htSig.layers.getD layer { wotsSig := #[], authPath := #[] }
-    let adrs := ADRS.zero.setLayer layer
+    let adrs := ADRS.zero.setLayer layer |>.setTreeAddr tIdx
     let newRoot := verifyXmssLayer xmssSig msg (lIdx % (1 <<< hPrime)) pkSeed adrs
     let newLIdx := tIdx % (1 <<< hPrime)
     let newTIdx := tIdx >>> hPrime
@@ -90,7 +85,7 @@ def verifyHypertree (htSig : HtSig) (forsRoot : Array UInt8)
 
     1. Structural checks (FORS dimensions, HT layers, randomizer)
     2. Compute message digest H_msg(R, pk.seed, pk.root, msg)
-    3. Extract FORS indices from digest
+    3. Extract tree address, leaf index, and FORS indices from digest
     4. Compute FORS public key from FORS signature
     5. Verify hypertree: d layers of XMSS verification
     6. Compare final root to pk.root -/
@@ -102,23 +97,18 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
   else
     -- Step 1: compute message digest
     let digest := hmsg sig.randomizer pk.seed pk.root msg
-    -- Step 2: extract FORS indices
+    -- Step 2: extract FORS indices and (treeAddr, leafIdx)
     let forsIndices := msgToForsIndices digest
-    -- Step 3: compute FORS public key
-    let forsAdrs := ADRS.zero.setType adrsForsTree
-    let forsPk := forsPkFromSig sig.forsSig forsIndices pk.seed forsAdrs
-    -- Step 4: extract tree address and leaf index from digest
-    -- FIPS 205: after md bits (forsK * forsA = 198 bits = 25 bytes),
-    -- the next (h - h') = 63 bits encode the tree address,
-    -- and the final h' = 3 bits encode the leaf index.
-    -- Total: 198 + 63 + 3 = 264 bits = 33 bytes.
     let mdBytes : Nat := (forsK * forsA + 7) / 8  -- 25
     let treeBits : Nat := h - hPrime  -- 63
     let leafBits : Nat := hPrime  -- 3
     let (treeAddr, leafIdx) := extractTreeLeaf digest mdBytes treeBits leafBits
-    -- Step 5: verify hypertree
+    -- Step 3: compute FORS public key (layer=0, tree=treeAddr, kp=leafIdx)
+    let forsAdrs := ADRS.zero.setTreeAddr treeAddr |>.setTypeAndClear adrsForsTree |>.setKeyPairAddr leafIdx
+    let forsPk := forsPkFromSig sig.forsSig forsIndices pk.seed forsAdrs
+    -- Step 4: verify hypertree
     let computedRoot := verifyHypertree sig.htSig forsPk pk.seed treeAddr leafIdx
-    -- Step 6: compare
+    -- Step 5: compare
     computedRoot == pk.root
 
 end LeanPqc.Sphincs

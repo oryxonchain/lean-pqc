@@ -2,6 +2,7 @@ export * as lamport from "./lamport";
 export * as winternitz from "./winternitz";
 export * as falcon from "./falcon";
 export * as falconNtt from "./falcon-ntt";
+export * as sphincs from "./sphincs";
 export { keccak256 } from "./keccak";
 export {
   generateOnChainKey,

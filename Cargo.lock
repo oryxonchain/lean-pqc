@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "falcon_registry"
 version = "0.1.0"
+
+[[package]]
+name = "sphincs_registry"
+version = "0.1.0"

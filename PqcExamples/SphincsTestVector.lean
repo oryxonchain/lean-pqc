@@ -58,4 +58,17 @@ private def tv_msg : Array UInt8 := #[108, 101, 97, 110, 45, 112, 113, 99, 32, 1
   | some _ => IO.println "PASS: SPHINCS+ sig decoded"
   | none => IO.println "FAIL: SPHINCS+ sig decode failed"
 
+#eval do
+  if verifyFromBytes tv_pk tv_sig tv_msg then
+    IO.println "PASS: FIPS 205 SLH-DSA-SHA2-128f full verifyFromBytes = true"
+  else
+    throw (IO.userError "FAIL: FIPS 205 SLH-DSA-SHA2-128f verifyFromBytes = false")
+
+#eval do
+  let badMsg := tv_msg.setIfInBounds 0 ((tv_msg.getD 0 0) ^^^ 1)
+  if !verifyFromBytes tv_pk tv_sig badMsg then
+    IO.println "PASS: tampered message rejected"
+  else
+    throw (IO.userError "FAIL: tampered message accepted")
+
 end PqcExamples.SphincsTestVector

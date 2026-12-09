@@ -8,5 +8,8 @@ edition = "2021"
 [lib]
 name = "falcon_registry"
 crate-type = ["cdylib"]
+[workspace]
+members = [".", "programs/sphincs_registry"]
+
 [workspace.metadata.cli]
 solana = "4.4.2"
