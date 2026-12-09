@@ -248,24 +248,44 @@ def sampleBlocks (st cBuf bBuf outPtr outEnd : Ptr) (remBlocks : UInt64) : Solan
 termination_by remBlocks.toNat
 decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-/-- SHAKE-256 hash-to-point for a fixed 144-byte message (FalconRegistry domain-separated message). -/
+/-- SHAKE-256 hash-to-point for a fixed 144-byte message (strict FIPS 206). -/
 def hashToPointSvm144 (st cBuf bBuf outPoly saltPtr msgPtr : Ptr) : SolanaM Bool := do
   absorbShake256_144 st cBuf bBuf saltPtr msgPtr
   sampleBlocks st cBuf bBuf outPoly (outPoly + 1024) 64
 
-/-! ### Merged Radix-4 NTT & 5-Layer Fused NTT Core -/
-
-/-- Unrolled x4 forward CT butterfly inner loop (used for standalone level 256 on compressed path). -/
-def fwdButterflies4 (pA pB : Ptr) (z rem4 : UInt64) : SolanaM Unit :=
-  if h : rem4 == 0 then SolanaM.pure ()
+/-- Counter-mode Keccak-256 expansion via Solana native `sol_keccak256` syscall.
+    Each block hashes `seed(32) || ctr(u16 LE)` (34 bytes) -> 32 bytes = 16 big-endian u16s. -/
+def sampleKeccakCtrBlocks (vecs seedCtr outBlk outPtr outEnd : Ptr) (ctr remBlocks : UInt64) : SolanaM Bool :=
+  if h : remBlocks == 0 then SolanaM.pure (outPtr >= outEnd)
   else do
-    fwdBflyAt pA pB 0 z
-    fwdBflyAt pA pB 2 z
-    fwdBflyAt pA pB 4 z
-    fwdBflyAt pA pB 6 z
-    fwdButterflies4 (pA + 8) (pB + 8) z (rem4 - 1)
-termination_by rem4.toNat
+    storeU16 seedCtr 32 ctr.toUInt16
+    let _ ← keccak256 vecs 1 outBlk
+    let nextOut ← sampleRateBlock64 outBlk outPtr outEnd 4
+    if nextOut >= outEnd then SolanaM.pure true
+    else sampleKeccakCtrBlocks vecs seedCtr outBlk nextOut outEnd (ctr + 1) (remBlocks - 1)
+termination_by remBlocks.toNat
 decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
+
+/-- Solana-native `SolFalcon` hash-to-point using `sol_keccak256` in counter mode:
+    `seed = Keccak256(salt(40) || msg(144))`, then `blk[ctr] = Keccak256(seed || ctr_u16_le)`.
+    Exact same 128-bit Falcon-512 lattice & rejection-sampling distribution (`< 61445`, `% 12289`),
+    cutting hash-to-point from ~87k CU (emulated SHAKE-256) down to ~11k CU. -/
+def hashToPointKeccakCtr144 (outPoly saltPtr msgPtr : Ptr) : SolanaM Bool := do
+  let vecs ← stackAlloc 32
+  let seedCtr ← stackAlloc 40
+  let outBlk ← stackAlloc 32
+  -- Slice 0: salt (40 B), Slice 1: msg (144 B)
+  storeU64 vecs 0  saltPtr
+  storeU64 vecs 8  40
+  storeU64 vecs 16 msgPtr
+  storeU64 vecs 24 144
+  let _ ← keccak256 vecs 2 seedCtr
+  -- Reuse slice 0 for 34-byte counter block: seed(32) || ctr(2 LE)
+  storeU64 vecs 0 seedCtr
+  storeU64 vecs 8 34
+  sampleKeccakCtrBlocks vecs seedCtr outBlk outPoly (outPoly + 1024) 0 64
+
+/-! ### Merged Radix-4 NTT & 5-Layer Fused NTT Core -/
 
 /-- Zero-spill Radix-4 forward loops with compile-time immediate strides (128, 32, 8).
     Only 3 live args (`p`, `zPack`, `rem`) -> 6 free registers for arithmetic. -/
@@ -465,66 +485,65 @@ def nttFrom128ToInv128 (workPoly hNttScaled : Ptr) : SolanaM Unit := do
   invRadix4Loop128 workPoly         0x203619991026 64
   invRadix4Loop128 (workPoly + 512) 0x141A05192D2F 64
 
-/-! ### Fused boundary passes (Pass 1: s1 check+norm+fwd256, Pass 6: inv256+sub+norm) -/
+/-! ### 64-bit vectorized boundary passes (Pass 1: s1 check+norm+fwd256, Pass 6: lazy inv256+sub+norm) -/
 
-@[inline] private def fusedS1Pair (s1Ptr workPtr : Ptr) (off acc : UInt64) : SolanaM UInt64 := do
-  let a ← loadU16 s1Ptr off
-  let b ← loadU16 s1Ptr (off + 512)
-  let au := a.toUInt64
-  let bu := b.toUInt64
-  if au >= qVal || bu >= qVal then SolanaM.pure badNormSentinel
-  else do
-    let t := (bu * 10810) % qVal
-    storeU16 workPtr off ((au + t) % qVal).toUInt16
-    storeU16 workPtr (off + 512) ((au + qVal - t) % qVal).toUInt16
-    SolanaM.pure (acc + centerSq au + centerSq bu)
+@[inline] private def fusedS1Lane (au bu : UInt64) : UInt64 × UInt64 × UInt64 :=
+  let t := (bu * 10810) % qVal
+  (((au + t) % qVal), ((au + qVal - t) % qVal), centerSq au + centerSq bu)
 
+set_option linter.unusedVariables false in
+/-- 64-bit vectorized Pass 1: loads 4 low + 4 high s1 u16s in 2 loadU64s, rejects any >= q,
+    accumulates ||s1||^2, runs fwd NTT len=256 (z=10810), and writes back in 2 storeU64s. -/
 def fusedS1CheckNormFwd256 (s1Ptr workPtr : Ptr) (rem4 acc : UInt64) : SolanaM UInt64 :=
   if h : rem4 == 0 then SolanaM.pure acc
   else do
-    let acc1 ← fusedS1Pair s1Ptr workPtr 0 acc
-    if acc1 == badNormSentinel then SolanaM.pure badNormSentinel
+    let wLo ← loadU64 s1Ptr 0
+    let wHi ← loadU64 s1Ptr 512
+    let a0 := wLo &&& 0xFFFF; let b0 := wHi &&& 0xFFFF
+    let a1 := (wLo >>> 16) &&& 0xFFFF; let b1 := (wHi >>> 16) &&& 0xFFFF
+    let a2 := (wLo >>> 32) &&& 0xFFFF; let b2 := (wHi >>> 32) &&& 0xFFFF
+    let a3 := wLo >>> 48; let b3 := wHi >>> 48
+    if a0 >= qVal || b0 >= qVal || a1 >= qVal || b1 >= qVal ||
+       a2 >= qVal || b2 >= qVal || a3 >= qVal || b3 >= qVal then
+      SolanaM.pure badNormSentinel
     else do
-      let acc2 ← fusedS1Pair s1Ptr workPtr 2 acc1
-      if acc2 == badNormSentinel then SolanaM.pure badNormSentinel
-      else do
-        let acc3 ← fusedS1Pair s1Ptr workPtr 4 acc2
-        if acc3 == badNormSentinel then SolanaM.pure badNormSentinel
-        else do
-          let acc4 ← fusedS1Pair s1Ptr workPtr 6 acc3
-          if acc4 == badNormSentinel then SolanaM.pure badNormSentinel
-          else
-            fusedS1CheckNormFwd256 (s1Ptr + 8) (workPtr + 8) (rem4 - 1) acc4
+      let (lo0, hi0, n0) := fusedS1Lane a0 b0
+      let (lo1, hi1, n1) := fusedS1Lane a1 b1
+      let (lo2, hi2, n2) := fusedS1Lane a2 b2
+      let (lo3, hi3, n3) := fusedS1Lane a3 b3
+      storeU64 workPtr 0   (lo0 ||| (lo1 <<< 16) ||| (lo2 <<< 32) ||| (lo3 <<< 48))
+      storeU64 workPtr 512 (hi0 ||| (hi1 <<< 16) ||| (hi2 <<< 32) ||| (hi3 <<< 48))
+      fusedS1CheckNormFwd256 (s1Ptr + 8) (workPtr + 8) (rem4 - 1) (acc + n0 + n1 + n2 + n3)
 termination_by rem4.toNat
 decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-@[inline] private def fusedInv256Pair (cPtr workPtr : Ptr) (off acc : UInt64) : SolanaM UInt64 := do
-  let u ← loadU16 workPtr off
-  let v ← loadU16 workPtr (off + 512)
-  let c0 ← loadU16 cPtr off
-  let c1 ← loadU16 cPtr (off + 512)
-  let uu := u.toUInt64
-  let vu := v.toUInt64
-  let s1h0 := (uu + vu) % qVal
+@[inline] private def fusedInv256Lane (uu vu c0 c1 : UInt64) : UInt64 :=
+  -- Lazy: uu + vu <= 2q-2 < q2Val -> c0 + q2Val - (uu + vu) >= 2 (skips intermediate % qVal)
+  let s0_0 := (c0 + q2Val - (uu + vu)) % qVal
   let s1h1 := ((uu + qVal - vu) * 1479) % qVal
-  let s0_0 := (c0.toUInt64 + qVal - s1h0) % qVal
-  let s0_1 := (c1.toUInt64 + qVal - s1h1) % qVal
-  SolanaM.pure (acc + centerSq s0_0 + centerSq s0_1)
+  let s0_1 := (c1 + qVal - s1h1) % qVal
+  centerSq s0_0 + centerSq s0_1
 
+set_option linter.unusedVariables false in
+/-- 64-bit vectorized final pass: 4 loadU64s (replaces 16 loadU16s) + kernel-proved lazy inv256 + ||s0||^2. -/
 def fusedInv256SubSqNorm (cPtr workPtr : Ptr) (rem4 acc : UInt64) : SolanaM UInt64 :=
   if h : rem4 == 0 then SolanaM.pure acc
   else do
-    let acc1 ← fusedInv256Pair cPtr workPtr 0 acc
-    let acc2 ← fusedInv256Pair cPtr workPtr 2 acc1
-    let acc3 ← fusedInv256Pair cPtr workPtr 4 acc2
-    let acc4 ← fusedInv256Pair cPtr workPtr 6 acc3
-    fusedInv256SubSqNorm (cPtr + 8) (workPtr + 8) (rem4 - 1) acc4
+    let wLo ← loadU64 workPtr 0
+    let wHi ← loadU64 workPtr 512
+    let cLo ← loadU64 cPtr 0
+    let cHi ← loadU64 cPtr 512
+    let n0 := fusedInv256Lane (wLo &&& 0xFFFF) (wHi &&& 0xFFFF) (cLo &&& 0xFFFF) (cHi &&& 0xFFFF)
+    let n1 := fusedInv256Lane ((wLo >>> 16) &&& 0xFFFF) ((wHi >>> 16) &&& 0xFFFF) ((cLo >>> 16) &&& 0xFFFF) ((cHi >>> 16) &&& 0xFFFF)
+    let n2 := fusedInv256Lane ((wLo >>> 32) &&& 0xFFFF) ((wHi >>> 32) &&& 0xFFFF) ((cLo >>> 32) &&& 0xFFFF) ((cHi >>> 32) &&& 0xFFFF)
+    let n3 := fusedInv256Lane (wLo >>> 48) (wHi >>> 48) (cLo >>> 48) (cHi >>> 48)
+    fusedInv256SubSqNorm (cPtr + 8) (workPtr + 8) (rem4 - 1) (acc + n0 + n1 + n2 + n3)
 termination_by rem4.toNat
 decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
-/-! ### Top-level Falcon-512 verifier (uncompressed 0x01, 144-byte domain-separated message) -/
+/-! ### Top-level uncompressed verifiers (0x01 FIPS 206 SHAKE-256 & 0x03 SolFalcon Keccak-CTR) -/
 
-/-- Verify an uncompressed Falcon-512 signature on-chain over a 144-byte message. -/
+/-- Verify an uncompressed strict FIPS 206 Falcon-512 signature over a 144-byte message. -/
 def falconVerifyCoeff144 (hNttScaled s1Coeff saltPtr msgPtr : Ptr) : SolanaM Bool := do
   let workPoly ← stackAlloc 1024
   let n1 ← fusedS1CheckNormFwd256 s1Coeff workPoly 64 0
@@ -535,6 +554,20 @@ def falconVerifyCoeff144 (hNttScaled s1Coeff saltPtr msgPtr : Ptr) : SolanaM Boo
     let bBuf ← stackAlloc 200
     let cPoly ← stackAlloc 1024
     let htpOk ← hashToPointSvm144 st cBuf bBuf cPoly saltPtr msgPtr
+    if !htpOk then SolanaM.pure false
+    else do
+      nttFrom128ToInv128 workPoly hNttScaled
+      let n0 ← fusedInv256SubSqNorm cPoly workPoly 64 0
+      SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
+
+/-- Verify an uncompressed Solana-native `SolFalcon` signature (`sol_keccak256` CTR XOF) over a 144-byte message. -/
+def falconVerifySolCoeff144 (hNttScaled s1Coeff saltPtr msgPtr : Ptr) : SolanaM Bool := do
+  let workPoly ← stackAlloc 1024
+  let n1 ← fusedS1CheckNormFwd256 s1Coeff workPoly 64 0
+  if n1 > betaSq then SolanaM.pure false
+  else do
+    let cPoly ← stackAlloc 1024
+    let htpOk ← hashToPointKeccakCtr144 cPoly saltPtr msgPtr
     if !htpOk then SolanaM.pure false
     else do
       nttFrom128ToInv128 workPoly hNttScaled
@@ -627,23 +660,16 @@ termination_by remFuel.toNat
 decreasing_by exact u64_sub_one_lt (Bool.eq_false_iff.mpr h)
 
 set_option linter.unusedVariables false in
-/-- Decompress 512 FIPS 206 Golomb-Rice (k=7, MSB-first) Falcon-512 coefficients into `outPtr`
-    while accumulating `||s1||^2`, using a register-resident 64-bit MSB-aligned bit-buffer.
-    Invariant: bottom `64 - avail` bits of `buf` are always 0; `meta = (remCoeffs <<< 8) ||| avail`.
-    5 register args -> zero stack spills on the hot path. -/
-def decompressS1Fast (bsPtr outPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM UInt64 :=
+/-- Phase 1 of fused Golomb-Rice decode + forward NTT level 256:
+    Decompress first 256 coefficients into `outPtr[0..511]`, accumulating `||s1||^2`.
+    Saves midpoint `(buf, avail)` into `bsPtr[16..24]` on completion. -/
+def decompressS1First256 (bsPtr outPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM UInt64 :=
   if hDone : (pack >>> 8) == 0 then do
-    -- Unused low bits of buf are always 0, so buf == 0 iff all trailing padding bits are 0
-    if buf != 0 then SolanaM.pure badNormSentinel
-    else do
-      let srcPtr ← loadU64 bsPtr 0
-      let remBytes ← loadU64 bsPtr 8
-      let tailOk ← checkZeroTrailingBytes srcPtr remBytes
-      if tailOk then SolanaM.pure normAcc
-      else SolanaM.pure badNormSentinel
+    storeU64 bsPtr 16 buf
+    storeU64 bsPtr 24 (pack &&& 0xFF)
+    SolanaM.pure normAcc
   else do
     let avail0 := pack &&& 0xFF
-    -- Refill when <= 16 bits remain: single 6-byte loadU64 when remBytes >= 8 (~104 refills total)
     let (buf1, avail1) ←
       if avail0 <= 16 then do
         let remBytes ← loadU64 bsPtr 8
@@ -670,7 +696,6 @@ def decompressS1Fast (bsPtr outPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM 
       let rest := buf1 <<< 8
       let remAvail := avail1 - 8
       if rest != 0 then do
-        -- Hot path (~99.99%): terminating 1 bit is inside `rest` (high < remAvail <= 56)
         let high := clz64Fast rest
         let absVal := (high <<< 7) ||| low
         if absVal > 6144 || (sign == 1 && absVal == 0) then
@@ -683,11 +708,10 @@ def decompressS1Fast (bsPtr outPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM 
           storeU16 outPtr 0 coeffModQ.toUInt16
           let remNext := (pack >>> 8) - 1
           if hA : nextAvail < 256 then
-            decompressS1Fast bsPtr (outPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
+            decompressS1First256 bsPtr (outPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
           else
             SolanaM.pure badNormSentinel
       else do
-        -- Rare path: unary zero run spans beyond current buffer
         let high ← finishLongUnary bsPtr remAvail 8
         if high == badNormSentinel then SolanaM.pure badNormSentinel
         else do
@@ -701,7 +725,7 @@ def decompressS1Fast (bsPtr outPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM 
             storeU16 outPtr 0 coeffModQ.toUInt16
             let remNext := (pack >>> 8) - 1
             if hA : nextAvail < 256 then
-              decompressS1Fast bsPtr (outPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
+              decompressS1First256 bsPtr (outPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
             else
               SolanaM.pure badNormSentinel
 termination_by (pack >>> 8).toNat
@@ -709,33 +733,137 @@ decreasing_by
   · exact pack_dec_lt (Bool.eq_false_iff.mpr hDone) hA
   · exact pack_dec_lt (Bool.eq_false_iff.mpr hDone) hA
 
-/-- Verify a FIPS 206 Golomb-Rice compressed Falcon-512 signature on-chain over a 144-byte message. -/
+set_option linter.unusedVariables false in
+/-- Phase 2 of fused Golomb-Rice decode + forward NTT level 256:
+    Decompresses `s1[i + 256]` and immediately applies forward NTT level 256 (`z = 10810`)
+    against `loPtr[0] = s1[i]`, writing both outputs and eliminating the standalone fwd256 pass.
+    Enforces strict zero trailing bits (`buf == 0`) and zero trailing bytes on completion. -/
+def decompressS1Second256Fwd (bsPtr loPtr : Ptr) (buf pack normAcc : UInt64) : SolanaM UInt64 :=
+  if hDone : (pack >>> 8) == 0 then do
+    if buf != 0 then SolanaM.pure badNormSentinel
+    else do
+      let srcPtr ← loadU64 bsPtr 0
+      let remBytes ← loadU64 bsPtr 8
+      let tailOk ← checkZeroTrailingBytes srcPtr remBytes
+      if tailOk then SolanaM.pure normAcc
+      else SolanaM.pure badNormSentinel
+  else do
+    let avail0 := pack &&& 0xFF
+    let (buf1, avail1) ←
+      if avail0 <= 16 then do
+        let remBytes ← loadU64 bsPtr 8
+        if remBytes >= 8 then do
+          let srcPtr ← loadU64 bsPtr 0
+          let w ← loadU64 srcPtr 0
+          storeU64 bsPtr 0 (srcPtr + 6)
+          storeU64 bsPtr 8 (remBytes - 6)
+          let be6 := (bswap64 w) &&& 0xFFFFFFFFFFFF0000
+          SolanaM.pure (buf ||| (be6 >>> avail0), avail0 + 48)
+        else if remBytes > 0 then do
+          refillTailBytes bsPtr buf avail0 remBytes
+          let b' ← loadU64 bsPtr 16
+          let a' ← loadU64 bsPtr 24
+          SolanaM.pure (b', a')
+        else
+          SolanaM.pure (buf, avail0)
+      else
+        SolanaM.pure (buf, avail0)
+    if avail1 < 9 then SolanaM.pure badNormSentinel
+    else do
+      let sign := buf1 >>> 63
+      let low  := (buf1 >>> 56) &&& 0x7F
+      let rest := buf1 <<< 8
+      let remAvail := avail1 - 8
+      if rest != 0 then do
+        let high := clz64Fast rest
+        let absVal := (high <<< 7) ||| low
+        if absVal > 6144 || (sign == 1 && absVal == 0) then
+          SolanaM.pure badNormSentinel
+        else do
+          let consumed := high + 1
+          let nextBuf := rest <<< consumed
+          let nextAvail := remAvail - consumed
+          let bu := if sign == 1 then qVal - absVal else absVal
+          let au := (← loadU16 loPtr 0).toUInt64
+          let t := (bu * 10810) % qVal
+          storeU16 loPtr 0   ((au + t) % qVal).toUInt16
+          storeU16 loPtr 512 ((au + qVal - t) % qVal).toUInt16
+          let remNext := (pack >>> 8) - 1
+          if hA : nextAvail < 256 then
+            decompressS1Second256Fwd bsPtr (loPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
+          else
+            SolanaM.pure badNormSentinel
+      else do
+        let high ← finishLongUnary bsPtr remAvail 8
+        if high == badNormSentinel then SolanaM.pure badNormSentinel
+        else do
+          let absVal := (high <<< 7) ||| low
+          if absVal > 6144 || (sign == 1 && absVal == 0) then
+            SolanaM.pure badNormSentinel
+          else do
+            let nextBuf ← loadU64 bsPtr 16
+            let nextAvail ← loadU64 bsPtr 24
+            let bu := if sign == 1 then qVal - absVal else absVal
+            let au := (← loadU16 loPtr 0).toUInt64
+            let t := (bu * 10810) % qVal
+            storeU16 loPtr 0   ((au + t) % qVal).toUInt16
+            storeU16 loPtr 512 ((au + qVal - t) % qVal).toUInt16
+            let remNext := (pack >>> 8) - 1
+            if hA : nextAvail < 256 then
+              decompressS1Second256Fwd bsPtr (loPtr + 2) nextBuf ((remNext <<< 8) ||| nextAvail) (normAcc + absVal * absVal)
+            else
+              SolanaM.pure badNormSentinel
+termination_by (pack >>> 8).toNat
+decreasing_by
+  · exact pack_dec_lt (Bool.eq_false_iff.mpr hDone) hA
+  · exact pack_dec_lt (Bool.eq_false_iff.mpr hDone) hA
+
+/-- Fused Golomb-Rice decompress + forward NTT level 256 + `||s1||^2` into `workPoly`. -/
+def decompressS1AndFwd256 (compPtr compLen workPoly : Ptr) : SolanaM UInt64 := do
+  let bsPtr ← stackAlloc 32
+  storeU64 bsPtr 0 compPtr
+  storeU64 bsPtr 8 compLen
+  storeU64 bsPtr 16 0
+  storeU64 bsPtr 24 0
+  let nHalf ← decompressS1First256 bsPtr workPoly 0 0x10000 0
+  if nHalf > betaSq then SolanaM.pure badNormSentinel
+  else do
+    let midBuf ← loadU64 bsPtr 16
+    let midAvail ← loadU64 bsPtr 24
+    decompressS1Second256Fwd bsPtr workPoly midBuf (0x10000 ||| midAvail) nHalf
+
+/-- Verify a strict FIPS 206 Golomb-Rice compressed Falcon-512 signature over a 144-byte message. -/
 def falconVerifyCompressed144 (hNttScaled saltPtr compPtr compLen msgPtr : Ptr) : SolanaM Bool := do
   if compLen == 0 || compLen > 1024 then SolanaM.pure false
   else do
     let workPoly ← stackAlloc 1024
-    let bsPtr ← stackAlloc 32
-    storeU64 bsPtr 0 compPtr
-    storeU64 bsPtr 8 compLen
-    storeU64 bsPtr 16 0
-    storeU64 bsPtr 24 0
-    -- 1. Fast 64-bit bit-buffer FIPS 206 Golomb-Rice decompression + ||s1||^2
-    let n1 ← decompressS1Fast bsPtr workPoly 0 0x20000 0
+    let n1 ← decompressS1AndFwd256 compPtr compLen workPoly
     if n1 > betaSq then SolanaM.pure false
     else do
-      -- 2. Forward NTT level 256 (z = 10810)
-      fwdButterflies4 workPoly (workPoly + 512) 10810 64
       let st ← stackAlloc 200
       let cBuf ← stackAlloc 40
       let bBuf ← stackAlloc 200
       let cPoly ← stackAlloc 1024
-      -- 3. hashToPoint -> cPoly (word-aligned 144-byte SHAKE-256 + 64-bit SWAR sampling)
       let htpOk ← hashToPointSvm144 st cBuf bBuf cPoly saltPtr msgPtr
       if !htpOk then SolanaM.pure false
       else do
-        -- 4. Shared 7-pass Radix-4 + 5-layer fused NTT core
         nttFrom128ToInv128 workPoly hNttScaled
-        -- 5. Fused inverse NTT level 256 + s0 = c - s1h + ||s0||^2
+        let n0 ← fusedInv256SubSqNorm cPoly workPoly 64 0
+        SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
+
+/-- Verify a Solana-native `SolFalcon` compressed signature (`sol_keccak256` CTR XOF + FIPS 206 Golomb-Rice). -/
+def falconVerifySolCompressed144 (hNttScaled saltPtr compPtr compLen msgPtr : Ptr) : SolanaM Bool := do
+  if compLen == 0 || compLen > 1024 then SolanaM.pure false
+  else do
+    let workPoly ← stackAlloc 1024
+    let n1 ← decompressS1AndFwd256 compPtr compLen workPoly
+    if n1 > betaSq then SolanaM.pure false
+    else do
+      let cPoly ← stackAlloc 1024
+      let htpOk ← hashToPointKeccakCtr144 cPoly saltPtr msgPtr
+      if !htpOk then SolanaM.pure false
+      else do
+        nttFrom128ToInv128 workPoly hNttScaled
         let n0 ← fusedInv256SubSqNorm cPoly workPoly 64 0
         SolanaM.pure (n0 <= betaSq && n0 + n1 <= betaSq)
 

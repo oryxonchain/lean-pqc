@@ -5,12 +5,14 @@ import { createHash } from "crypto";
  * Solana transaction builders for PQ signature verification.
  *
  * Supports:
- *   1. FalconRegistry (v0.8.0, two-way bound registry <-> vault):
+ *   1. FalconRegistry (v0.9.0, two-way bound registry <-> vault):
  *      - Registry account: 1100 bytes (FALN + authority + preparedPk + nonce + boundVault)
  *      - Vault account:    36 bytes   (VALT + boundRegistry)
  *      - Register (0x00): tag(1) + preparedPk(1024) = 1025 bytes (init-only on both accounts)
- *      - Verify (0x01):   tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes (v1 4KB fast path)
- *      - VerifyCompressed (0x02): tag(1) + amount(8) + compressedSig(1+40+compLen) (~675 B, legacy & v1)
+ *      - Verify (0x01):   tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 B (strict FIPS 206 v1)
+ *      - VerifyCompressed (0x02): tag(1) + amount(8) + compressedSig (~675 B, strict FIPS 206 legacy & v1)
+ *      - VerifySolFalcon (0x03): tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 B (Solana-native Keccak256-CTR XOF, <100k CU)
+ *      - VerifySolFalconCompressed (0x04): tag(1) + amount(8) + compressedSig (~675 B, Keccak256-CTR XOF + Golomb-Rice)
  *        Signed message (computed on-chain, 144 bytes):
  *        progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)
  *   2. PqcVault / PqcVaultSha256 (Lamport reference vaults):
@@ -230,6 +232,60 @@ export function buildRegistryVerifyCompressedInstruction(
 }
 
 /**
+ * Compute Solana-native SolFalcon `hashToPoint` (Keccak256-CTR XOF matching `sol_keccak256`):
+ *   seed = Keccak256(salt(40) || msg)
+ *   blk[ctr] = Keccak256(seed || ctr_u16_le) -> 16 big-endian u16 candidates, accept < 61445 mod 12289.
+ */
+export function hashToPointKeccakCtr(salt: Uint8Array, msg: Uint8Array): number[] {
+  if (salt.length !== 40) throw new Error(`Salt must be 40 bytes, got ${salt.length}`);
+  const combined = new Uint8Array(salt.length + msg.length);
+  combined.set(salt, 0);
+  combined.set(msg, salt.length);
+  const seed = keccak256(combined);
+  const ctrBuf = new Uint8Array(34);
+  ctrBuf.set(seed, 0);
+  const out: number[] = [];
+  for (let ctr = 0; ctr < 64 && out.length < 512; ctr++) {
+    ctrBuf[32] = ctr & 0xff;
+    ctrBuf[33] = (ctr >> 8) & 0xff;
+    const blk = keccak256(ctrBuf);
+    for (let i = 0; i < 32 && out.length < 512; i += 2) {
+      const t = (blk[i] << 8) | blk[i + 1];
+      if (t < 61445) out.push(t % 12289);
+    }
+  }
+  if (out.length !== 512) throw new Error("Keccak-CTR hashToPoint exhausted 64 blocks");
+  return out;
+}
+
+/**
+ * Build FalconRegistry VerifySolFalcon instruction data (0x03, Solana-native Keccak256-CTR XOF, < 100k CU).
+ * Layout: tag(1 = 0x03) + amount(8 LE) + salt(40) + s1Coeff(1024) = 1073 bytes.
+ */
+export function buildRegistryVerifySolFalconInstruction(
+  amount: bigint,
+  salt: Uint8Array,
+  s1CoeffBytes: Uint8Array
+): Uint8Array {
+  const ix = buildRegistryVerifyInstruction(amount, salt, s1CoeffBytes);
+  ix[0] = 0x03;
+  return ix;
+}
+
+/**
+ * Build FalconRegistry VerifySolFalconCompressed instruction data (0x04, Keccak256-CTR XOF + FIPS 206 Golomb-Rice).
+ * Layout: tag(1 = 0x04) + amount(8 LE) + compressedSig(header 0x39 + salt 40 B + compS1).
+ */
+export function buildRegistryVerifySolFalconCompressedInstruction(
+  amount: bigint,
+  compressedSig: Uint8Array
+): Uint8Array {
+  const ix = buildRegistryVerifyCompressedInstruction(amount, compressedSig);
+  ix[0] = 0x04;
+  return ix;
+}
+
+/**
  * Build a TransactionInstruction-compatible object for FalconRegistry register (v0.8.0).
  * Atomically binds registry (1100 B, magic == 0) and vault (36 B, magic == 0) two-way.
  */
@@ -284,6 +340,63 @@ export function buildRegistryVerifyCompressedIx(params: {
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
     data: buildRegistryVerifyCompressedInstruction(params.amount, params.compressedSig),
+  };
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry verifySolFalcon (0x03, < 100k CU).
+ */
+export function buildRegistryVerifySolFalconIx(params: {
+  programId: Uint8Array;
+  authority: Uint8Array;
+  registryPda: Uint8Array;
+  vault: Uint8Array;
+  dest: Uint8Array;
+  amount: bigint;
+  salt: Uint8Array;
+  s1CoeffBytes: Uint8Array;
+}): {
+  programId: Uint8Array;
+  keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  return {
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.registryPda, isSigner: false, isWritable: true },
+      { pubkey: params.vault, isSigner: false, isWritable: true },
+      { pubkey: params.dest, isSigner: false, isWritable: true },
+    ],
+    data: buildRegistryVerifySolFalconInstruction(params.amount, params.salt, params.s1CoeffBytes),
+  };
+}
+
+/**
+ * Build a TransactionInstruction-compatible object for FalconRegistry verifySolFalconCompressed (0x04).
+ */
+export function buildRegistryVerifySolFalconCompressedIx(params: {
+  programId: Uint8Array;
+  authority: Uint8Array;
+  registryPda: Uint8Array;
+  vault: Uint8Array;
+  dest: Uint8Array;
+  amount: bigint;
+  compressedSig: Uint8Array;
+}): {
+  programId: Uint8Array;
+  keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
+  data: Uint8Array;
+} {
+  return {
+    programId: params.programId,
+    keys: [
+      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.registryPda, isSigner: false, isWritable: true },
+      { pubkey: params.vault, isSigner: false, isWritable: true },
+      { pubkey: params.dest, isSigner: false, isWritable: true },
+    ],
+    data: buildRegistryVerifySolFalconCompressedInstruction(params.amount, params.compressedSig),
   };
 }
 

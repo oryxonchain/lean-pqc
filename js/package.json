@@ -1,6 +1,6 @@
 {
   "name": "lean-pqc",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Post-quantum signature key generation, signing, and verification for Solana",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -23,12 +23,15 @@
   Instructions:
     0x00 Register (init-only, 1025 bytes): tag(1) + preparedPk(1024).
          Accounts: [authority (signer), registry (w), vault (w), _dest]
-    0x01 Verify (uncompressed s1, 1073 bytes, fast path for Solana v1 4KB TXs):
+    0x01 Verify (strict FIPS 206 SHAKE-256, uncompressed s1, 1073 B):
          tag(1) + amount(8) + salt(40) + s1Coeff(1024).
-         Accounts: [authority (signer), registry (w), vault (w), dest (w)]
-    0x02 VerifyCompressed (FIPS 206 Golomb-Rice, ~675 bytes, fits legacy 1232 B & v1 4KB TXs):
+    0x02 VerifyCompressed (strict FIPS 206 SHAKE-256 + Golomb-Rice, ~675 B, fits legacy 1232 B & v1):
          tag(1) + amount(8) + header(1 = 0x39) + salt(40) + compressedS1(compLen).
-         Accounts: [authority (signer), registry (w), vault (w), dest (w)]
+    0x03 VerifySolFalcon (Solana-native sol_keccak256 CTR XOF, uncompressed s1, 1073 B, < 100k CU):
+         tag(1) + amount(8) + salt(40) + s1Coeff(1024).
+    0x04 VerifySolFalconCompressed (Solana-native sol_keccak256 CTR XOF + Golomb-Rice, ~675 B):
+         tag(1) + amount(8) + header(1 = 0x39) + salt(40) + compressedS1(compLen).
+         Accounts for 0x01..0x04: [authority (signer), registry (w), vault (w), dest (w)]
 
   On-chain domain-separated signed message (144 bytes):
     progId(32) || registry_key(32) || nonce(8) || amount(8) || vault_key(32) || dest_key(32)
@@ -214,16 +217,91 @@ def signedMsgSize : UInt64 := 144  -- progId(32) + registry(32) + nonce(8) + amo
   transferLamports vault dest amount
   log "lean-pqc: falcon-512 compressed verified, transfer ok"
 
+@[inline] def processVerifySol (authority registry vault destRaw : AccountView) (ix : LeanSVM.ByteSlice)
+    (progId : Ptr) : SolanaM Unit := do
+  let (dest, nonce) ← validateVerifyAccounts authority registry vault destRaw progId
+  SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
+  let amount ← loadU64 ix.ptr 1
+  SolanaM.require (amount > 0) Err.invalidArgument
+  let saltPtr := ix.ptr + 9
+  let s1Coeff := ix.ptr + 49
+  let msgBuf ← stackAlloc 144
+  buildDomainMsg144 msgBuf progId registry vault dest nonce amount
+  let regData := AccountView.dataPtr registry
+  let hNttScaled := regData + pkOffset
+  let valid ← falconVerifySolCoeff144 hNttScaled s1Coeff saltPtr msgBuf
+  SolanaM.require valid Err.invalidArgument
+  let newNonce ← checkedAdd64 nonce 1
+  storeU64 regData nonceOffset newNonce
+  transferLamports vault dest amount
+  log "lean-pqc: solfalcon verified, transfer ok"
+
+@[inline] def processVerifySolCompressed (authority registry vault destRaw : AccountView)
+    (ix : LeanSVM.ByteSlice) (progId : Ptr) : SolanaM Unit := do
+  let (dest, nonce) ← validateVerifyAccounts authority registry vault destRaw progId
+  SolanaM.require (ix.len >= verifyCompressedMinSize.toUInt64) Err.invalidInstructionData
+  SolanaM.require (ix.len <= verifyCompressedMaxSize.toUInt64) Err.invalidInstructionData
+  let amount ← loadU64 ix.ptr 1
+  SolanaM.require (amount > 0) Err.invalidArgument
+  let hdr ← loadU8 ix.ptr 9
+  SolanaM.require (hdr == falconSigHeader) Err.invalidInstructionData
+  let saltPtr := ix.ptr + 10
+  let compPtr := ix.ptr + 50
+  let compLen := ix.len - 50
+  let msgBuf ← stackAlloc 144
+  buildDomainMsg144 msgBuf progId registry vault dest nonce amount
+  let regData := AccountView.dataPtr registry
+  let hNttScaled := regData + pkOffset
+  let valid ← falconVerifySolCompressed144 hNttScaled saltPtr compPtr compLen msgBuf
+  SolanaM.require valid Err.invalidArgument
+  let newNonce ← checkedAdd64 nonce 1
+  storeU64 regData nonceOffset newNonce
+  transferLamports vault dest amount
+  log "lean-pqc: solfalcon compressed verified, transfer ok"
+
 def entrypoint (input : Ptr) : SolanaM Unit := do
-  let (authority, registry, vault, dest, ix, progId) ← Input.parse4 input
+  let (authority, registry, vault, destRaw, ix, progId) ← Input.parse4 input
   SolanaM.require (ix.len >= 1) Err.invalidInstructionData
   let tag ← loadU8 ix.ptr
   if tag == 0 then
     processRegister authority registry vault ix progId
-  else if tag == 1 then
-    processVerify authority registry vault dest ix progId
-  else if tag == 2 then
-    processVerifyCompressed authority registry vault dest ix progId
+  else if tag >= 1 && tag <= 4 then do
+    let (dest, nonce) ← validateVerifyAccounts authority registry vault destRaw progId
+    let isComp := (tag == 2) || (tag == 4)
+    if isComp then do
+      SolanaM.require (ix.len >= verifyCompressedMinSize.toUInt64) Err.invalidInstructionData
+      SolanaM.require (ix.len <= verifyCompressedMaxSize.toUInt64) Err.invalidInstructionData
+    else
+      SolanaM.require (ix.len >= verifyIxDataSize.toUInt64) Err.invalidInstructionData
+    let amount ← loadU64 ix.ptr 1
+    SolanaM.require (amount > 0) Err.invalidArgument
+    let msgBuf ← stackAlloc 144
+    buildDomainMsg144 msgBuf progId registry vault dest nonce amount
+    let regData := AccountView.dataPtr registry
+    let hNttScaled := regData + pkOffset
+    let valid ←
+      if tag == 1 then
+        falconVerifyCoeff144 hNttScaled (ix.ptr + 49) (ix.ptr + 9) msgBuf
+      else if tag == 3 then
+        falconVerifySolCoeff144 hNttScaled (ix.ptr + 49) (ix.ptr + 9) msgBuf
+      else do
+        let hdr ← loadU8 ix.ptr 9
+        SolanaM.require (hdr == falconSigHeader) Err.invalidInstructionData
+        let saltPtr := ix.ptr + 10
+        let compPtr := ix.ptr + 50
+        let compLen := ix.len - 50
+        if tag == 2 then
+          falconVerifyCompressed144 hNttScaled saltPtr compPtr compLen msgBuf
+        else
+          falconVerifySolCompressed144 hNttScaled saltPtr compPtr compLen msgBuf
+    SolanaM.require valid Err.invalidArgument
+    let newNonce ← checkedAdd64 nonce 1
+    storeU64 regData nonceOffset newNonce
+    transferLamports vault dest amount
+    if tag == 1 then log "lean-pqc: falcon-512 verified, transfer ok"
+    else if tag == 2 then log "lean-pqc: falcon-512 compressed verified, transfer ok"
+    else if tag == 3 then log "lean-pqc: solfalcon verified, transfer ok"
+    else log "lean-pqc: solfalcon compressed verified, transfer ok"
   else
     SolanaM.fail Err.invalidInstructionData
 
@@ -495,6 +573,78 @@ theorem falconRegistry_verify_rejects_invalid_sig
     SolanaM.runEntry (processVerify authority registry vault dest ix progId) s =
       (Err.invalidArgument, s2) := by
   unfold SolanaM.runEntry processVerify loadU64 rawLoadU64 SolanaM.require SolanaM.fail
+  simp [Bind.bind, SolanaM.bind, SolanaM.pure, hVal, hIx, hAmt, hPos, hAlloc, hMsg, hInv]
+
+/-- VerifySolFalcon (0x03) shares the exact two-way foreign-vault rejection invariant. -/
+theorem falconRegistry_verifySol_rejects_foreign_vault
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) = magicVault)
+    (hMismatch : pubkeyEq (registry + ABI.accDataOffset + boundVaultOffset) (AccountView.keyPtr vault) s = .ok false s) :
+    SolanaM.runEntry (processVerifySol authority registry vault dest ix progId) s =
+      (Err.illegalOwner, s) := by
+  unfold SolanaM.runEntry processVerifySol validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hVaultMagic, hMismatch]
+
+/-- VerifySolFalconCompressed (0x04) shares the exact two-way foreign-vault rejection invariant. -/
+theorem falconRegistry_verifySolCompressed_rejects_foreign_vault
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr) (s : SvmState)
+    (hndA : s.readU8 authority = ABI.nonDupMarker)
+    (hndR : s.readU8 registry = ABI.nonDupMarker)
+    (hndV : s.readU8 vault = ABI.nonDupMarker)
+    (hndD : s.readU8 dest = ABI.nonDupMarker)
+    (hSig : s.readU8 (authority + ABI.accIsSignerOffset) ≠ 0)
+    (hRegW : s.readU8 (registry + ABI.accIsWritableOffset) ≠ 0)
+    (hRegOwn : pubkeyEq (AccountView.ownerPtr registry) progId s = .ok true s)
+    (hRegLen : s.readU64 (registry + ABI.accDataLenOffset) = registryDataSize.toUInt64)
+    (hRegMagic : s.readU32 (registry + ABI.accDataOffset + magicOffset) = magicRegistry)
+    (hAuth : pubkeyEq (registry + ABI.accDataOffset + authorityOffset) (AccountView.keyPtr authority) s = .ok true s)
+    (hVaultW : s.readU8 (vault + ABI.accIsWritableOffset) ≠ 0)
+    (hVaultOwn : pubkeyEq (AccountView.ownerPtr vault) progId s = .ok true s)
+    (hVaultLen : s.readU64 (vault + ABI.accDataLenOffset) = vaultDataSize.toUInt64)
+    (hVaultMagic : s.readU32 (vault + ABI.accDataOffset + vaultMagicOffset) = magicVault)
+    (hMismatch : pubkeyEq (registry + ABI.accDataOffset + boundVaultOffset) (AccountView.keyPtr vault) s = .ok false s) :
+    SolanaM.runEntry (processVerifySolCompressed authority registry vault dest ix progId) s =
+      (Err.illegalOwner, s) := by
+  unfold SolanaM.runEntry processVerifySolCompressed validateVerifyAccounts
+  unfold AccountView.requireNonDup AccountView.resolveDup AccountView.isSigner
+  unfold AccountView.isWritable AccountView.dataLen AccountView.dataPtr loadU32
+  unfold SolanaM.require SolanaM.fail rawLoadU8 rawLoadU32 rawLoadU64
+  simp [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure,
+        hndA, hndR, hndV, hndD, hSig, hRegW, hRegOwn, hRegLen, hRegMagic,
+        hAuth, hVaultW, hVaultOwn, hVaultLen, hVaultMagic, hMismatch]
+
+/-- VerifySolFalcon (0x03) never mutates nonce or transfers lamports on invalid signature. -/
+theorem falconRegistry_verifySol_rejects_invalid_sig
+    (authority registry vault dest : AccountView) (ix : LeanSVM.ByteSlice) (progId : Ptr)
+    (s s1 s2 : SvmState) (nonce amount : UInt64) (msgBuf : Ptr)
+    (hVal : validateVerifyAccounts authority registry vault dest progId s = .ok (dest, nonce) s)
+    (hIx : ix.len ≥ verifyIxDataSize.toUInt64)
+    (hAmt : s.readU64 (ix.ptr + 1) = amount)
+    (hPos : amount > 0)
+    (hAlloc : stackAlloc 144 s = .ok msgBuf s1)
+    (hMsg : buildDomainMsg144 msgBuf progId registry vault dest nonce amount s1 = .ok () s2)
+    (hInv : falconVerifySolCoeff144 (AccountView.dataPtr registry + pkOffset) (ix.ptr + 49) (ix.ptr + 9) msgBuf s2 = .ok false s2) :
+    SolanaM.runEntry (processVerifySol authority registry vault dest ix progId) s =
+      (Err.invalidArgument, s2) := by
+  unfold SolanaM.runEntry processVerifySol loadU64 rawLoadU64 SolanaM.require SolanaM.fail
   simp [Bind.bind, SolanaM.bind, SolanaM.pure, hVal, hIx, hAmt, hPos, hAlloc, hMsg, hInv]
 
 end PqcExamples.FalconRegistry

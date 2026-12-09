@@ -15,9 +15,14 @@ import {
   buildRegistryRegisterInstruction,
   buildRegistryVerifyInstruction,
   buildRegistryVerifyCompressedInstruction,
+  buildRegistryVerifySolFalconInstruction,
+  buildRegistryVerifySolFalconCompressedInstruction,
   buildRegistryRegisterIx,
   buildRegistryVerifyIx,
   buildRegistryVerifyCompressedIx,
+  buildRegistryVerifySolFalconIx,
+  buildRegistryVerifySolFalconCompressedIx,
+  hashToPointKeccakCtr,
   FALCON_REGISTRY_DATA_SIZE,
   FALCON_VAULT_DATA_SIZE,
 } from "../src/solana";
@@ -264,5 +269,41 @@ describe("FalconRegistry: verifyCompressed instruction (0x02, FIPS 206 Golomb-Ri
 
     const v1MultiSigTotal = 256 + 3 * 675; // 3 compressed Falcon-512 verify payloads in a single v1 TX
     assert.ok(v1MultiSigTotal < 4096, `3x compressed Falcon v1 TX (${v1MultiSigTotal}B) must fit in 4096B`);
+  });
+});
+
+describe("FalconRegistry: SolFalcon instructions (0x03 / 0x04, Keccak256-CTR XOF)", () => {
+  const salt = new Uint8Array(40);
+  crypto.getRandomValues(salt);
+  const s1Coeff = serializeS1Coeff(Array.from({ length: 512 }, (_, i) => i % 256));
+  const compressedSig = new Uint8Array(666);
+  compressedSig[0] = 0x39;
+  crypto.getRandomValues(compressedSig.subarray(1));
+
+  it("hashToPointKeccakCtr produces 512 canonical coefficients < 12289 deterministically", () => {
+    const msg = new Uint8Array(144).fill(0x42);
+    const c1 = hashToPointKeccakCtr(salt, msg);
+    const c2 = hashToPointKeccakCtr(salt, msg);
+    assert.strictEqual(c1.length, 512);
+    assert.deepStrictEqual(c1, c2);
+    for (const v of c1) assert.ok(v >= 0 && v < Q);
+  });
+
+  it("0x03 VerifySolFalcon and 0x04 VerifySolFalconCompressed emit correct tags and sizes", () => {
+    const ix3 = buildRegistryVerifySolFalconInstruction(5000n, salt, s1Coeff);
+    assert.strictEqual(ix3.length, 1073);
+    assert.strictEqual(ix3[0], 0x03);
+    const ix4 = buildRegistryVerifySolFalconCompressedInstruction(5000n, compressedSig);
+    assert.strictEqual(ix4.length, 675);
+    assert.strictEqual(ix4[0], 0x04);
+    assert.strictEqual(ix4[9], 0x39);
+
+    const k = new Uint8Array(32);
+    const tx3 = buildRegistryVerifySolFalconIx({ programId: k, authority: k, registryPda: k, vault: k, dest: k, amount: 1n, salt, s1CoeffBytes: s1Coeff });
+    const tx4 = buildRegistryVerifySolFalconCompressedIx({ programId: k, authority: k, registryPda: k, vault: k, dest: k, amount: 1n, compressedSig });
+    assert.strictEqual(tx3.data[0], 0x03);
+    assert.strictEqual(tx4.data[0], 0x04);
+    assert.strictEqual(tx3.keys.length, 4);
+    assert.strictEqual(tx4.keys.length, 4);
   });
 });

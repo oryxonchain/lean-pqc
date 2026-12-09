@@ -300,4 +300,29 @@ theorem svmVerify_fusedCore_mul_equiv (f h : UInt64)
     (f * h) % SvmVerify.qVal = ((f % SvmVerify.qVal) * h) % SvmVerify.qVal :=
   u64_mul_mod_left f h (by omega) hh
 
+/-- Exact UInt64 equivalence of the lazy subtraction in `fusedInv256Lane`:
+    skipping `% q` on `uu + vu` and computing `(c0 + 2*q - (uu + vu)) % q`
+    never underflows and equals `(c0 + q - (uu + vu) % q) % q`. -/
+theorem svmVerify_fusedInv256_lazy_equiv (c0 uu vu : UInt64)
+    (hc0 : c0.toNat < 12289) (huu : uu.toNat < 12289) (hvu : vu.toNat < 12289) :
+    (c0 + SvmVerify.q2Val - (uu + vu)) % SvmVerify.qVal =
+    (c0 + SvmVerify.qVal - (uu + vu) % SvmVerify.qVal) % SvmVerify.qVal := by
+  have hq : SvmVerify.qVal.toNat = 12289 := rfl
+  have hq2 : SvmVerify.q2Val.toNat = 24578 := rfl
+  have huv : (uu + vu).toNat = uu.toNat + vu.toNat := by rw [UInt64.toNat_add]; omega
+  have huvm : ((uu + vu) % SvmVerify.qVal).toNat < 12289 := by
+    rw [UInt64.toNat_mod, hq]; exact Nat.mod_lt _ (by decide)
+  have hL : (c0 + SvmVerify.q2Val).toNat = c0.toNat + 24578 := by rw [UInt64.toNat_add, hq2]; omega
+  have hR : (c0 + SvmVerify.qVal).toNat = c0.toNat + 12289 := by rw [UInt64.toNat_add, hq]; omega
+  have hleL : uu + vu ≤ c0 + SvmVerify.q2Val := by change (uu + vu).toNat ≤ (c0 + SvmVerify.q2Val).toNat; omega
+  have hleR : (uu + vu) % SvmVerify.qVal ≤ c0 + SvmVerify.qVal := by
+    change ((uu + vu) % SvmVerify.qVal).toNat ≤ (c0 + SvmVerify.qVal).toNat; omega
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  change ((c0 + SvmVerify.q2Val - (uu + vu)) % SvmVerify.qVal).toNat =
+         ((c0 + SvmVerify.qVal - (uu + vu) % SvmVerify.qVal) % SvmVerify.qVal).toNat
+  rw [UInt64.toNat_mod, UInt64.toNat_sub_of_le _ _ hleL, hL,
+      UInt64.toNat_mod, UInt64.toNat_sub_of_le _ _ hleR, hR,
+      UInt64.toNat_mod, hq]
+  omega
+
 end LeanPqc.Falcon
