@@ -2,151 +2,129 @@
 
 Formally verified post-quantum signature verification for Solana, written in Lean 4.
 
-Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a dependency. Zero `sorry`. Zero custom axioms. Zero `partial def`. Compiles to Solana sBPF through lean-svm with certified lowering, optimization, and refinement.
+Imports [lean-svm](https://github.com/aeyakovenko/lean-svm) as a pinned dependency (`de0effd`). Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem is verified strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`. Compiles to Solana sBPF v3 through `lean-svm --certify` with certified lowering, optimization, and refinement.
 
 ## The problem
 
-Every Solana wallet uses Ed25519. Every EVM wallet uses secp256k1. Both are vulnerable to quantum attack on the same math (elliptic curve discrete log). Solana set March 31, 2027 as the target for post-quantum asset security on mainnet.
+Every Solana wallet uses Ed25519. Every EVM wallet uses secp256k1. Both are vulnerable to quantum attack via elliptic curve discrete log.
 
-PQC signatures are big. ML-DSA-44 is 2,420 bytes per signature. Falcon-512 is ~666 bytes. Transaction v1 raised the limit to 4,096 bytes, but dropped address lookup tables. Every account address is now a full 32 bytes inline. Two ML-DSA signers exceed the TX limit. Even Falcon's 897-byte public key eats space that doesn't change between transactions.
+PQC signatures are larger than Ed25519's 64 bytes. ML-DSA-65 is 3,309 bytes. Falcon-512 is ~666 bytes compressed (1,024 bytes uncompressed `s1`). Solana Transaction v1 (SIMD-0385) raises the transaction limit to 4,096 bytes while removing address lookup tables. Storing Falcon's prepared public key on-chain in a registry account keeps verification transactions well inside the 4,096-byte v1 limit.
 
 ## What we're building
 
-Five PQC signature verification schemes, all formally verified in Lean 4, targeting Solana on-chain verification through lean-svm.
+Five PQC signature verification schemes in Lean 4, targeting Solana on-chain verification through `lean-svm`.
 
 **Working today:**
 
 | Scheme | Standard | Sig | PK | Status | Use case |
 |---|---|---|---|---|---|
-| Falcon-512 | FIPS 206 | ~666 B | 897 B | Full e2e verification passing | Routine transactions, pokos, best size/security for v1 TXs |
-| Lamport | - | 8,192 B | 16,384 B | Complete, proved | Simplest hash-based, one-time, lowest CU |
-| WOTS+ w=16 | - | 2,144 B | 2,144 B | Complete, proved | Compact hash-based, one-time |
+| Falcon-512 | FIPS 206 | ~666 B compressed / 1,024 B on-chain `s1` | 897 B raw / 1,024 B prepared NTT | Full e2e verification live on mainnet | Routine v1 transactions, pokos, smallest lattice footprint |
+| Lamport | - | 8,192 B | 16,384 B | Complete, proved (off-chain + reference vault) | Simplest hash-based, one-time (exceeds single-TX limit) |
+| WOTS+ w=16 | - | 2,144 B | 2,144 B | Complete, proved (off-chain) | Compact hash-based, one-time |
 
 **In progress:**
 
 | Scheme | Standard | Sig | PK | Status | Use case |
 |---|---|---|---|---|---|
-| ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | All components match FIPS 204 reference, needs NTT for e2e | Cold storage, multisig, strongest NIST security level |
-| SPHINCS+-128f | FIPS 205 | 17,088 B | 32 B | Parameters corrected, full verify not yet tested | Hash-only fallback, no lattice assumptions, coldest storage |
+| ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | Component tests pass, needs 7-layer NTT for e2e | Cold storage, multisig, NIST level 3 |
+| SPHINCS+-128f | FIPS 205 | 17,088 B | 32 B | SHA2 tweakable hash + MGF1 implemented, needs reference vector validation | Stateless hash-based fallback |
 
-ML-DSA-65 needs an incomplete 7-layer NTT ported from pq-crystals/dilithium. Every other component (ExpandA, SampleInBall, decompose, z decoding, t1 decoding) matches the Python pqcrypto reference. SPHINCS+ parameters match FIPS 205 Table 2. Full verify needs testing against a reference vector.
+## Falcon Key Registry (`PqcExamples.FalconRegistry`)
 
-## Falcon Key Registry
+The registry stores a prepared Falcon-512 public key (`NTT(h) * N_inv mod q`, 1,024 bytes) on-chain so verify transactions reference a 32-byte account pubkey instead of sending the public key inline.
 
-The registry stores Falcon-512 public keys on-chain in PDA accounts. Transactions reference the PDA (32 bytes) instead of passing the full 897-byte key inline.
+The program compiles to a 40,000-byte sBPF v3 binary via `lean-svm --certify`, certified at all 3 compiler levels (lowering, optimization, refinement), with 0 heap allocation and 2,800 bytes peak stack (under Solana's 4 KB stack frame limit).
 
-**Without registry:** 666 (sig) + 897 (pk) = 1,563 bytes per signer
-**With registry:** 666 (sig) + 32 (pda ref) = 698 bytes per signer
+On-chain pipeline (`LeanPqc.Falcon.SvmVerify`):
+1. Canonical range check: rejects any `s1` coefficient `>= 12289` (prevents signature malleability)
+2. Multi-block SHAKE-256 `hashToPoint` over stack-based `keccak-f[1600]` (fail-closed)
+3. Direct `||s1||^2` norm check from coefficient-form `s1`
+4. Forward CT butterfly NTT (`psi = 49`) with branch-subtract modular arithmetic
+5. Pointwise multiplication with pre-scaled `NTT(h) * N_inv`
+6. Unscaled GS inverse butterfly NTT (no separate `1/N` scaling pass)
+7. Fused `s0 = c - s1*h` and `||s0||^2` norm check against `beta^2 = 34034726`
 
-Two Falcon signers in one v1 transaction with 2,700 bytes left for instructions.
-
-The registry program compiles to a 12,104-byte sBPF binary via lean-svm, certified at all 3 compiler levels (lowering, optimization, refinement), zero heap allocation. Verified on OtterSec/Solscan via [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify).
-
-The registry runs full Falcon-512 verification on-chain: SHAKE-256 hashToPoint (via stack-based keccak-f1600) + NTT-domain pointwise polynomial multiplication + norm bound check. No placeholders. The public key is stored in NTT form (prepared offchain) so verification does 512 pointwise muls instead of schoolbook O(n^2).
-
-**Accounts layout:**
+**Account layout (1,068 bytes):**
 
 ```
-Registry PDA (1068 bytes):
+Registry account (1068 bytes):
   [0..4]       FALN magic (0x46414C4E)
   [4..36]      authority ed25519 pubkey
-  [36..1060]   1024-byte prepared Falcon PK (NTT form, 512 x u16 LE)
-  [1060..1068] nonce (u64, anti-replay)
+  [36..1060]   prepared Falcon-512 PK: NTT(h) * N_inv mod q (512 x u16 LE, each < 12289)
+  [1060..1068] nonce (u64 LE, incremented on each verified transfer)
 ```
 
 **Instructions:**
-- `0x00` InitRegistry: store authority pubkey, zero nonce
-- `0x01` Verify: full Falcon-512 verification (hashToPoint + pointwise mul + norm check), increment nonce, transfer
-- `0x02` WritePkChunk: write up to 512 bytes of prepared PK at an offset (call twice for full 1024-byte PK)
+- `0x00` Register (init-only, 1,025 bytes): `tag(1) + preparedPk(1024)`. Requires `magic == 0` and all 512 coefficients `< 12289`. Once initialized, Ed25519 alone cannot overwrite the registered Falcon key or reset the nonce.
+- `0x01` Verify (1,073 bytes): `tag(1) + amount(8) + salt(40) + s1Coeff(1024)`. Computes the 144-byte domain-separated message on-chain (`progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)`), verifies Falcon-512, increments nonce, and transfers lamports from vault to dest.
 
-WritePkChunk exists because SIMD-0296 (4096-byte transactions) is active on mainnet but not all devnet validators. On mainnet, register can be done in a single v1 transaction. On devnet, use InitRegistry + WritePkChunk x2.
+Current wire format sends uncompressed `s1` (1,073 B IX data, fitting comfortably inside a 4,096 B Solana v1 transaction). On-chain Golomb-Rice decompression (666 B compressed wire format) is next on the roadmap.
 
-## On-chain programs
+## On-chain program
 
-| Program | Binary | Status |
-|---|---|---|
-| PqcVaultSha256 | 3,520 B | Certified. Lamport SHA-256 hash-chain gated vault. Ready to deploy. |
-| FalconRegistry | 12,104 B | Certified. Full Falcon-512 verification. Verified on mainnet (testing, real signatures): [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) ([OtterSec](https://verify.osec.io/status/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp)) |
-| PqcVault | - | Keccak-256 gated vault. Uses lean-svm native sol_keccak256 ([PR #27](https://github.com/aeyakovenko/lean-svm/pull/27)). Ready to compile. |
+| Program | Certified sBPF v3 Binary | Stack | Status |
+|---|---|---|---|
+| `FalconRegistry` | 40,000 B | 2,800 B | Certified (all 3 levels, 0 heap). Mainnet program: [`7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp`](https://solscan.io/account/7LfaVMstjiTGPePBSQqN2v4jnmXV9TqanigQkhmYeYsp) |
 
-## Theorems
+Additional on-chain programs (ML-DSA-65, SPHINCS+-128f, multi-scheme cold-storage multisig) are on the roadmap; `FalconRegistry` is the single active Solana contract in this repository.
 
-41 theorems, all kernel-checked, zero sorry.
+## Formal proofs
 
-**Conservation of lamports:** `pqcVault_transfer_conserves_lamports`, `pqcVaultSha256_transfer_conserves_lamports`, `falconRegistry_transfer_conserves_lamports`
+All theorems are checked purely in the Lean 4 kernel with zero `sorry`, zero `native_decide`, and zero custom axioms (enforced in CI via `Lean.collectAxioms`, strictly `[propext, Classical.choice, Quot.sound]`):
 
-**Signature correctness:** `verify_sign_correct` (Lamport), `verify_sign_correct` (WOTS+), `verify_element_correct` (both), `hashIter_compose`, `hashIter_split`
+- **On-chain `FalconRegistry` handler safety:** `falconRegistry_transfer_conserves_lamports`, `falconRegistry_register_rejects_unsigned`, `falconRegistry_register_rejects_reinit`, `falconRegistry_verify_rejects_unsigned`, `falconRegistry_verify_rejects_bad_magic`
+- **Signature completeness:** `verify_sign_correct` and `verify_element_correct` for Lamport and WOTS+, plus `hashIter_compose` and `hashIter_split`
+- **Cryptographic parameters & structure:** pure-kernel primality proof `MlDsa.q_is_prime` (`q = 8380417`), `q % (2*n) = 1` for Falcon and ML-DSA, polynomial dimension preservation, and parameter bounds
 
-**Structural:** polynomial sizes, key sizes, signature sizes, scheme budget proofs, security parameter relationships
+Note on proof scope: `lean-svm --certify` certifies compiler lowering, optimization, and codegen refinement for the shipped `.so` binaries, while our Lean theorems currently cover handler authorization/immutability guards, lamport conservation, and pure Lamport/WOTS+ completeness. End-to-end equivalence between `SvmVerify` and `Falcon.verify` is ongoing work.
 
-The conservation proofs are the ones that matter for on-chain safety. They prove that total lamports across source and destination accounts are preserved by every transfer, regardless of signature verification outcome.
-
-## JavaScript library
+## JavaScript SDK
 
 ```
 npm install lean-pqc
 ```
 
 ```typescript
-import { lamport, winternitz, falcon } from 'lean-pqc'
-
-// Lamport
-const sk = lamport.generatePrivateKey()
-const pk = lamport.derivePublicKey(sk)
-const sig = lamport.sign(sk, new Uint8Array([1, 2, 3]))
-lamport.verify(pk, sig, new Uint8Array([1, 2, 3])) // true
-
-// WOTS+ (3.8x smaller signatures)
-const wsk = winternitz.generatePrivateKey()
-const wpk = winternitz.derivePublicKey(wsk)
-const wsig = winternitz.sign(wsk, new Uint8Array([1, 2, 3]))
-winternitz.verify(wpk, wsig, new Uint8Array([1, 2, 3])) // true
-
-// Falcon-512 verification
-const valid = falcon.verify(publicKey, signature, message)
-
-// Registry TX builders
 import {
+  falcon,
+  preparePubkey,
+  serializePreparedPk,
+  serializeS1Coeff,
+  buildRegistryMessage,
   buildRegistryRegisterInstruction,
-  buildRegistryVerifyInstruction
-} from 'lean-pqc'
+  buildRegistryVerifyInstruction,
+} from "lean-pqc";
+
+const preparedPkBytes = serializePreparedPk(preparePubkey(hCoeffs));
+const registerIx = buildRegistryRegisterInstruction(preparedPkBytes);
+
+const msg = buildRegistryMessage({ programId, registry, nonce, amount, vault, dest });
+const verifyIx = buildRegistryVerifyInstruction(amount, salt, serializeS1Coeff(s1Coeffs));
 ```
 
-Cross-verification tests compare JS outputs against hardcoded values from Lean `#eval`. If the JS ever diverges from the Lean implementation, the tests fail at the exact point of divergence.
-
-59 tests, 0 failures.
-
-## Build-time tests
-
-All hash and signature primitives tested at `#eval` time. CI catches any FAIL.
-
-**Passing:** Keccak-256 (11 NIST vectors), SHA-256 (9 NIST vectors), SHAKE-256 (2 NIST vectors), Lamport round-trip, WOTS+ round-trip, Falcon-512 full e2e, Multisig 2-of-2, ML-DSA component tests, SPHINCS+ structural tests.
-
-**Not yet passing:** ML-DSA-65 full verification (needs NTT), SPHINCS+ full verification (needs reference vector test).
+51 tests, 0 failures (including dense negacyclic NTT convolution against schoolbook multiplication, pre-folded `N_inv` unscaled inverse NTT, FIPS 206 Golomb-Rice round-trip, and Lean `#eval` cross-verification).
 
 ## Verified builds
 
-Every on-chain program goes through [solana-verify](https://github.com/Ellipsis-Labs/solana-verify) with a deterministic Docker build. The on-chain binary hash matches the reproducible build output. OtterSec confirms it.
+Reproducible on-chain verification uses [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify), which wraps `cargo-build-sbf` inside Docker to run `lake exe lean-svm build ... --certify` so `solana-verify` and OtterSec can verify pure-Lean sBPF binaries on Solscan.
 
-Solana's verified build pipeline assumes Rust. lean-svm programs aren't Rust. [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify) bridges the gap with a `cargo-build-sbf` wrapper that intercepts the Rust build step and runs the Lean build instead. One Docker image, one config file, full solana-verify compatibility. Works for any lean-svm program.
+## Next milestones
 
-## What's next
-
-1. **End-to-end with real PQClean Falcon signature** on mainnet
-3. **ML-DSA NTT** from pq-crystals/dilithium to unblock ML-DSA e2e
-4. **SPHINCS+ reference vector test** to validate the full verify pipeline
-5. **Multi-block SHAKE-256** for messages > 96 bytes
+1. Redeploy upgraded `FalconRegistry` (`40,000 B`) to mainnet and re-verify on OtterSec
+2. Publish `lean-pqc@0.7.0` to npm
+3. Propose static `.rodata` byte-table intrinsic to `lean-svm` to replace `if/else` twiddle tables (target: beat 175k CU)
+4. On-chain FIPS 206 Golomb-Rice decompression (666 B compressed signatures)
+5. Port 7-layer NTT for ML-DSA-65 e2e verification and validate SPHINCS+-128f against NIST vectors
 
 ## Building
 
-Requires Lean 4.36.0 (see `lean-toolchain`).
+Requires Lean `v4.36.0` (see `lean-toolchain`).
 
 ```
 lake update
-lake build
+lake build LeanPqc PqcExamples
+lake exe lean-svm build PqcExamples.FalconRegistry PqcExamples.FalconRegistry.entrypoint -o build/falcon_registry.so --certify
 ```
-
-First build fetches lean-svm (~10 min). Subsequent builds are incremental.
 
 ## License
 

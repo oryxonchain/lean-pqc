@@ -79,21 +79,46 @@ def ADRS.setHashAddr (a : ADRS) (hash : Nat) : ADRS :=
 
 /-! ### Tweakable hash functions -/
 
-/-- Tweakable hash: Th(pk.seed, ADRS, msg) = SHA-256(pk.seed || ADRS || msg)[0..n].
-    Truncated to n=16 bytes for SPHINCS+-SHA2-128f. -/
+/-- Compress 32-byte ADRS to 22-byte ADRS^c per FIPS 205 Section 11.2 (SHA2 instantiation):
+    layer(1) || tree(8) || type(1) || trailing(12). -/
+def ADRS.compress (a : ADRS) : Array UInt8 :=
+  #[a.bytes.getD 3 0] ++
+  a.bytes.extract 8 16 ++
+  #[a.bytes.getD 19 0] ++
+  a.bytes.extract 20 32
+
+/-- Tweakable hash for FIPS 205 SHA2-128f:
+    T_l(PK.seed, ADRS, M) = SHA-256(PK.seed || toByte(0, 64 - n) || ADRS^c || M)[0..n]. -/
 def th (pkSeed : Array UInt8) (adrs : ADRS) (msg : Array UInt8) : Array UInt8 :=
-  let digest := sha256 (pkSeed ++ adrs.bytes ++ msg)
+  let pad := Array.replicate (64 - n) (0 : UInt8)
+  let digest := sha256 (pkSeed ++ pad ++ adrs.compress ++ msg)
   digest.extract 0 n
 
-/-- PRF for secret value generation. -/
+/-- PRF for secret value generation (FIPS 205 SHA2-128f). -/
 def prf (pkSeed skSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
-  let digest := sha256 (pkSeed ++ adrs.bytes ++ skSeed)
+  let pad := Array.replicate (64 - n) (0 : UInt8)
+  let digest := sha256 (pkSeed ++ pad ++ adrs.compress ++ skSeed)
   digest.extract 0 n
 
-/-- Message hash: H_msg(R, pk.seed, pk.root, msg).
-    Produces enough output for FORS message indices. -/
+/-- MGF1-SHA-256 producing `outLen` bytes. -/
+def mgf1Sha256 (seed : Array UInt8) (outLen : Nat) : Array UInt8 :=
+  let blocks := (outLen + 31) / 32
+  let out := List.range blocks |>.foldl (fun acc ctr =>
+    let ctrBytes : Array UInt8 := #[
+      (ctr >>> 24).toUInt8,
+      (ctr >>> 16).toUInt8,
+      (ctr >>> 8).toUInt8,
+      ctr.toUInt8
+    ]
+    acc ++ sha256 (seed ++ ctrBytes)
+  ) #[]
+  out.extract 0 outLen
+
+/-- Message hash H_msg(R, PK.seed, PK.root, M) per FIPS 205 SHA2-128f:
+    MGF1-SHA-256(R || PK.seed || SHA-256(R || PK.seed || PK.root || M), m=34). -/
 def hmsg (r pkSeed pkRoot msg : Array UInt8) : Array UInt8 :=
-  sha256 (r ++ pkSeed ++ pkRoot ++ msg)
+  let inner := sha256 (r ++ pkSeed ++ pkRoot ++ msg)
+  mgf1Sha256 (r ++ pkSeed ++ inner) 34
 
 /-! ### WOTS+ chain (SHA-256 based, internal to SPHINCS+) -/
 
@@ -130,7 +155,7 @@ def wotsPkFromSig (sig : Array (Array UInt8)) (msgDigest : Array Nat) (pkSeed : 
 def computeRoot (leaf : Array UInt8) (authPath : Array (Array UInt8)) (leafIdx : Nat)
     (pkSeed : Array UInt8) (adrs : ADRS) : Array UInt8 :=
   let (root, _) := authPath.foldl (fun (node, idx) sibling =>
-    let adrs' := adrs.setTreeHeight (authPath.size - idx) |>.setTreeIndex (leafIdx >>> idx)
+    let adrs' := adrs.setTreeHeight (idx + 1) |>.setTreeIndex (leafIdx >>> (idx + 1))
     let parent := if (leafIdx >>> idx) % 2 == 0 then
       th pkSeed adrs' (node ++ sibling)
     else

@@ -4,15 +4,16 @@ import { createHash } from "crypto";
 /**
  * Solana transaction builders for PQ signature verification.
  *
- * Builds instruction data matching the PqcVault and PqcVaultSha256
- * on-chain program layouts. Works with @solana/web3.js TransactionInstruction.
- *
- * PqcVault instruction data layout:
- *   Bytes 0..8:    u64 transfer amount (little-endian)
- *   Bytes 8..40:   32-byte message hash
- *   For each of 256 elements:
- *     Bytes 40+i*64 .. 40+i*64+32:  sig element (preimage)
- *     Bytes 40+i*64+32 .. 40+i*64+64: pk element (expected hash)
+ * Supports:
+ *   1. FalconRegistry (mainnet):
+ *      - Register (0x00): tag(1) + preparedPk(1024) = 1025 bytes
+ *        preparedPk = NTT(h) * N_INV mod q, 512 x u16 LE
+ *      - Verify (0x01): tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes
+ *        Signed message (computed on-chain, 144 bytes):
+ *        progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)
+ *   2. PqcVault / PqcVaultSha256 (Lamport reference vaults):
+ *      - Layout: amount(8) + 256*sig(32) + 256*pkZero(32) + 256*pkOne(32) = 24584 bytes
+ *      - PK commitment: iterative hash chain over pkZero[0..255] || pkOne[0..255]
  */
 
 export type HashFunction = "keccak256" | "sha256";
@@ -28,7 +29,7 @@ function hashWith(fn: HashFunction, data: Uint8Array): Uint8Array {
 }
 
 /**
- * Lamport private key for on-chain use.
+ * Lamport private key for on-chain reference vault use.
  * Each key must be used for exactly ONE signature.
  */
 export interface LamportOnChainKey {
@@ -40,9 +41,7 @@ export interface LamportOnChainKey {
 }
 
 /**
- * Generate a Lamport keypair for on-chain verification.
- * @param hashFn Which hash to use. "sha256" for PqcVaultSha256 (deployable now),
- *               "keccak256" for PqcVault (when sol_keccak256 lands in lean-svm).
+ * Generate a Lamport keypair for reference vault verification.
  */
 export function generateOnChainKey(hashFn: HashFunction = "sha256"): LamportOnChainKey {
   const zero: Uint8Array[] = [];
@@ -65,16 +64,21 @@ export function generateOnChainKey(hashFn: HashFunction = "sha256"): LamportOnCh
 }
 
 /**
- * Compute the public key hash for on-chain storage.
- * This 32-byte hash is stored in the vault's account data at bytes 32..64.
+ * Compute the 32-byte PK commitment matching PqcVault / PqcVaultSha256 on-chain:
+ * Iterative hash chain over all 512 PK elements (pkZero[0..255], then pkOne[0..255]):
+ *   acc = H(pk[0])
+ *   acc = H(acc || pk[i]) for i = 1..511
  */
 export function publicKeyHash(key: LamportOnChainKey): Uint8Array {
-  const all = new Uint8Array(512 * 32);
-  for (let i = 0; i < 256; i++) {
-    all.set(key.pkZero[i], i * 32);
-    all.set(key.pkOne[i], (256 + i) * 32);
+  const allPks = [...key.pkZero, ...key.pkOne];
+  let acc = hashWith(key.hashFn, allPks[0]);
+  const pair = new Uint8Array(64);
+  for (let i = 1; i < allPks.length; i++) {
+    pair.set(acc, 0);
+    pair.set(allPks[i], 32);
+    acc = hashWith(key.hashFn, pair);
   }
-  return hashWith(key.hashFn, all);
+  return acc;
 }
 
 function getBit(hash: Uint8Array, i: number): boolean {
@@ -82,123 +86,126 @@ function getBit(hash: Uint8Array, i: number): boolean {
 }
 
 /**
- * Build the instruction data for a PQ-verified withdrawal.
- * The on-chain program computes msgHash from nonce || amount || dest_key,
- * so the client just needs to sign with the same parameters.
+ * Build the instruction data for a Lamport reference vault withdrawal.
+ * On-chain message hash: H(programId(32) || vault(32) || nonce(8) || amount(8) || dest(32))
  *
- * Layout: amount(8) + 256 * (sig_elem(32) + pk_elem(32)) = 16392 bytes
- *
- * @param key The Lamport private key (must not have been used before)
- * @param amount Transfer amount in lamports
- * @param nonce Current vault nonce (u64)
- * @param destPubkey Destination account public key (32 bytes)
- * @returns Instruction data buffer ready to submit
+ * Layout: amount(8) + 256 * sig(32) + 256 * pkZero(32) + 256 * pkOne(32) = 24584 bytes
  */
 export function buildWithdrawInstruction(
   key: LamportOnChainKey,
   amount: bigint,
   nonce: bigint,
-  destPubkey: Uint8Array
+  destPubkey: Uint8Array,
+  programId: Uint8Array = new Uint8Array(32),
+  vaultPubkey: Uint8Array = new Uint8Array(32)
 ): Uint8Array {
   const hash = key.hashFn === "sha256" ? sha256 : keccak256;
 
-  // Compute message hash: hash(nonce || amount || dest_key)
-  // Same computation the on-chain program does
-  const msgBuf = new Uint8Array(8 + 8 + 32);
+  const msgBuf = new Uint8Array(32 + 32 + 8 + 8 + 32);
   const view = new DataView(msgBuf.buffer);
-  view.setBigUint64(0, nonce, true);
-  view.setBigUint64(8, amount, true);
-  msgBuf.set(destPubkey, 16);
+  msgBuf.set(programId, 0);
+  msgBuf.set(vaultPubkey, 32);
+  view.setBigUint64(64, nonce, true);
+  view.setBigUint64(72, amount, true);
+  msgBuf.set(destPubkey, 80);
   const msgHash = hash(msgBuf);
 
-  // Sign: for each bit of msgHash, reveal the corresponding preimage
-  const sigElements: Uint8Array[] = [];
-  const pkElements: Uint8Array[] = [];
-  for (let i = 0; i < 256; i++) {
-    if (getBit(msgHash, i)) {
-      sigElements.push(key.one[i]);
-      pkElements.push(key.pkOne[i]);
-    } else {
-      sigElements.push(key.zero[i]);
-      pkElements.push(key.pkZero[i]);
-    }
-  }
-
-  // Build instruction data: amount(8) + 256 * (sig(32) + pk(32))
-  const ixData = new Uint8Array(8 + 256 * 64);
+  const ixData = new Uint8Array(8 + 256 * 32 + 512 * 32);
   const ixView = new DataView(ixData.buffer);
   ixView.setBigUint64(0, amount, true);
 
   for (let i = 0; i < 256; i++) {
-    const offset = 8 + i * 64;
-    ixData.set(sigElements[i], offset);
-    ixData.set(pkElements[i], offset + 32);
+    const sigElem = getBit(msgHash, i) ? key.one[i] : key.zero[i];
+    ixData.set(sigElem, 8 + i * 32);
+  }
+  const pkZeroBase = 8 + 256 * 32;
+  const pkOneBase = pkZeroBase + 256 * 32;
+  for (let i = 0; i < 256; i++) {
+    ixData.set(key.pkZero[i], pkZeroBase + i * 32);
+    ixData.set(key.pkOne[i], pkOneBase + i * 32);
   }
 
   return ixData;
 }
 
 /**
- * Build instruction data for FalconRegistry register instruction.
- * Stores a prepared Falcon-512 public key (NTT form) in a PDA.
+ * Build the exact 144-byte domain-separated message signed for FalconRegistry verify:
+ *   progId(32) || registry(32) || nonce(8 LE) || amount(8 LE) || vault(32) || dest(32)
+ */
+export function buildRegistryMessage(params: {
+  programId: Uint8Array;
+  registry: Uint8Array;
+  nonce: bigint;
+  amount: bigint;
+  vault: Uint8Array;
+  dest: Uint8Array;
+}): Uint8Array {
+  if (params.programId.length !== 32) throw new Error("programId must be 32 bytes");
+  if (params.registry.length !== 32) throw new Error("registry must be 32 bytes");
+  if (params.vault.length !== 32) throw new Error("vault must be 32 bytes");
+  if (params.dest.length !== 32) throw new Error("dest must be 32 bytes");
+
+  const msg = new Uint8Array(144);
+  const view = new DataView(msg.buffer);
+  msg.set(params.programId, 0);
+  msg.set(params.registry, 32);
+  view.setBigUint64(64, params.nonce, true);
+  view.setBigUint64(72, params.amount, true);
+  msg.set(params.vault, 80);
+  msg.set(params.dest, 112);
+  return msg;
+}
+
+/**
+ * Build instruction data for FalconRegistry register instruction (init-only).
+ * Stores a prepared Falcon-512 public key (NTT(h) * N_INV mod q) in a registry account.
  *
- * Layout: 1 byte (0x00 tag) + 1024 bytes (prepared PK, 512 x u16 LE)
- * Use preparePubkey() + serializePreparedPk() from falcon-ntt.ts to
- * transform a raw PK before calling this.
+ * Layout: 1 byte (0x00 tag) + 1024 bytes (prepared PK, 512 x u16 LE, each < 12289)
  */
 export function buildRegistryRegisterInstruction(preparedPkBytes: Uint8Array): Uint8Array {
   if (preparedPkBytes.length !== 1024) {
     throw new Error(`Prepared PK must be 1024 bytes, got ${preparedPkBytes.length}`);
   }
   const ix = new Uint8Array(1 + 1024);
-  ix[0] = 0x00; // register tag
+  ix[0] = 0x00;
   ix.set(preparedPkBytes, 1);
   return ix;
 }
 
 /**
- * Build instruction data for FalconRegistry verify instruction.
- * Full Falcon-512 verification: hashToPoint + NTT pointwise mul + norm check.
- *
- * Layout: 1 byte (0x01 tag) + 8 bytes (amount LE) + 40 bytes (salt)
- *         + 8 bytes (msgLen LE) + variable (message) + 1024 bytes (s1 NTT form)
- *
- * Use serializeS1Ntt() from falcon-ntt.ts to NTT-transform s1 before calling.
- */
-/**
  * Build FalconRegistry verify instruction data.
  *
- * Layout: tag(1) + amount(8) + salt(40) + s1Ntt(1024) = 1073 bytes
+ * Layout: tag(1) + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes
  *
- * The signed message is computed ON-CHAIN as:
- *   msg = nonce(8) || amount(8) || vault_key(32) || dest_key(32) = 80 bytes
- * The caller signs this message offchain (knowing the nonce, amount, vault, dest)
- * and the program recomputes it to verify the signature matches.
+ * s1CoeffBytes must be 512 coefficients in coefficient form (each in [0, 12288], u16 LE).
+ * Use serializeS1Coeff() from falcon-ntt.ts.
+ *
+ * The signed message is computed on-chain as:
+ *   progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32) = 144 bytes
  */
 export function buildRegistryVerifyInstruction(
   amount: bigint,
   salt: Uint8Array,
-  s1NttBytes: Uint8Array
+  s1CoeffBytes: Uint8Array
 ): Uint8Array {
   if (salt.length !== 40) {
     throw new Error(`Salt must be 40 bytes, got ${salt.length}`);
   }
-  if (s1NttBytes.length !== 1024) {
-    throw new Error(`s1 NTT must be 1024 bytes, got ${s1NttBytes.length}`);
+  if (s1CoeffBytes.length !== 1024) {
+    throw new Error(`s1 coefficients must be 1024 bytes, got ${s1CoeffBytes.length}`);
   }
-  // tag(1) + amount(8) + salt(40) + s1(1024) = 1073
   const ix = new Uint8Array(1073);
   const view = new DataView(ix.buffer);
-  ix[0] = 0x01; // verify tag
-  view.setBigUint64(1, amount, true); // LE
+  ix[0] = 0x01;
+  view.setBigUint64(1, amount, true);
   ix.set(salt, 9);
-  ix.set(s1NttBytes, 49);
+  ix.set(s1CoeffBytes, 49);
   return ix;
 }
 
 /**
  * Build a TransactionInstruction-compatible object for FalconRegistry register.
- * preparedPkBytes: 1024 bytes, NTT-form prepared PK from preparePubkey().
+ * preparedPkBytes: 1024 bytes from serializePreparedPk(preparePubkey(h)).
  */
 export function buildRegistryRegisterIx(params: {
   programId: Uint8Array;
@@ -227,7 +234,7 @@ export function buildRegistryRegisterIx(params: {
 
 /**
  * Build a TransactionInstruction-compatible object for FalconRegistry verify+transfer.
- * s1NttBytes: 1024 bytes, NTT-form s1 from serializeS1Ntt().
+ * s1CoeffBytes: 1024 bytes, coefficient-form s1 from serializeS1Coeff().
  */
 export function buildRegistryVerifyIx(params: {
   programId: Uint8Array;
@@ -237,7 +244,7 @@ export function buildRegistryVerifyIx(params: {
   dest: Uint8Array;
   amount: bigint;
   salt: Uint8Array;
-  s1NttBytes: Uint8Array;
+  s1CoeffBytes: Uint8Array;
 }): {
   programId: Uint8Array;
   keys: { pubkey: Uint8Array; isSigner: boolean; isWritable: boolean }[];
@@ -251,22 +258,18 @@ export function buildRegistryVerifyIx(params: {
       { pubkey: params.vault, isSigner: false, isWritable: true },
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
-    data: buildRegistryVerifyInstruction(params.amount, params.salt, params.s1NttBytes),
+    data: buildRegistryVerifyInstruction(params.amount, params.salt, params.s1CoeffBytes),
   };
 }
 
 /**
- * Build a TransactionInstruction-compatible object for PQ withdrawal.
- * Use with @solana/web3.js:
- *
- *   const ix = buildPqVerifyInstruction({ programId, authority, vault, dest, key, amount, nonce })
- *   const tx = new Transaction().add(new TransactionInstruction(ix))
+ * Build a TransactionInstruction-compatible object for Lamport reference vault withdrawal.
  */
 export function buildPqVerifyInstruction(params: {
-  programId: Uint8Array; // 32 bytes
-  authority: Uint8Array; // 32 bytes, signer
-  vault: Uint8Array;     // 32 bytes, writable, owned by program
-  dest: Uint8Array;      // 32 bytes, writable
+  programId: Uint8Array;
+  authority: Uint8Array;
+  vault: Uint8Array;
+  dest: Uint8Array;
   key: LamportOnChainKey;
   amount: bigint;
   nonce: bigint;
@@ -282,7 +285,14 @@ export function buildPqVerifyInstruction(params: {
       { pubkey: params.vault, isSigner: false, isWritable: true },
       { pubkey: params.dest, isSigner: false, isWritable: true },
     ],
-    data: buildWithdrawInstruction(params.key, params.amount, params.nonce, params.dest),
+    data: buildWithdrawInstruction(
+      params.key,
+      params.amount,
+      params.nonce,
+      params.dest,
+      params.programId,
+      params.vault
+    ),
   };
 }
 

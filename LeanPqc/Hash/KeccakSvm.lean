@@ -22,7 +22,7 @@ namespace LeanPqc.Hash.KeccakSvm
 
 /-! ### Stack access helpers -/
 
-@[inline] def st8 (buf : Ptr) (idx : Nat) : UInt64 := (idx * 8).toUInt64
+@[inline] def st8 (_buf : Ptr) (idx : Nat) : UInt64 := (idx * 8).toUInt64
 @[inline] def ld (buf : Ptr) (idx : Nat) : SolanaM UInt64 := loadU64 buf (st8 buf idx)
 @[inline] def sv (buf : Ptr) (idx : Nat) (v : UInt64) : SolanaM Unit := storeU64 buf (st8 buf idx) v
 

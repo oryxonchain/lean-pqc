@@ -46,19 +46,17 @@ def checkForsStructure (sig : ForsSig) : Bool :=
 def checkHtStructure (sig : HtSig) : Bool :=
   sig.layers.size == d
 
-/-- Extract WOTS+ message digest (base-w representation) from an n-byte value.
-    For w=16, each nibble is one digit. Returns wotsLen values. -/
+/-- Extract WOTS+ message digest (base-w representation, FIPS 205 big-endian nibbles).
+    For w=16, high nibble first then low nibble; checksum digits big-endian. -/
 def wotsBaseW (msg : Array UInt8) : Array Nat :=
-  -- len1 message digits (nibbles of msg)
   let msgDigits := Array.range wotsLen1 |>.map fun i =>
     let byteIdx := i / 2
     let b := (msg.getD byteIdx 0).toNat
-    if i % 2 == 0 then b &&& 0xF else b >>> 4
-  -- Compute checksum
+    if i % 2 == 0 then (b >>> 4) &&& 0xF else b &&& 0xF
   let csum := msgDigits.foldl (fun acc d => acc + (w - 1 - d)) 0
-  -- len2 checksum digits
   let csumDigits := Array.range wotsLen2 |>.map fun i =>
-    (csum >>> (i * 4)) &&& 0xF
+    let shift := (wotsLen2 - 1 - i) * 4
+    (csum >>> shift) &&& 0xF
   msgDigits ++ csumDigits
 
 /-- Verify one layer of the hypertree: verify the XMSS signature and

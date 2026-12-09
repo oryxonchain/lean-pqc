@@ -27,11 +27,6 @@ jobs:
           key: lean-pqc-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}
           restore-keys: lean-pqc-
 
-      - name: Fetch dependencies
-        run: |
-          export PATH="$HOME/.elan/bin:$PATH"
-          lake update
-
       - name: Build lean-pqc
         run: |
           export PATH="$HOME/.elan/bin:$PATH"
@@ -46,20 +41,54 @@ jobs:
             echo "PASS: no #eval test failures detected"
           fi
 
-      - name: Verify zero sorry
-        run: |
-          if grep -rn "^[^-/]*sorry" LeanPqc/ PqcExamples/ --include="*.lean"; then
-            echo "FAIL: found sorry in source code"
-            exit 1
-          else
-            echo "PASS: zero sorry in source code"
-          fi
-
       - name: Verify zero partial def
         run: |
-          if grep -rn "^partial def\|^  partial def" LeanPqc/ --include="*.lean"; then
-            echo "FAIL: found partial def in library (no termination proof)"
+          if grep -rn "^partial def\|^  partial def" LeanPqc/ PqcExamples/ --include="*.lean"; then
+            echo "FAIL: found partial def"
             exit 1
-          else
-            echo "PASS: zero partial def in library"
           fi
+          echo "PASS: zero partial def"
+
+      - name: Axiom census (forbids sorry, native_decide, bv_decide, custom axioms)
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake env lean --stdin <<'EOF'
+          import LeanPqc
+          import PqcExamples
+          import Lean
+          open Lean in
+          #eval show MetaM Unit from do
+            let env ← getEnv
+            let allowed : Std.HashSet Name := Std.HashSet.ofList [`propext, `Classical.choice, `Quot.sound]
+            let mut checked := 0
+            for (n, info) in env.constants.fold (init := #[]) (fun acc n info => acc.push (n, info)) do
+              let s := n.toString
+              if s.startsWith "LeanPqc." || s.startsWith "PqcExamples." then
+                if let .thmInfo _ := info then
+                  checked := checked + 1
+                  let extra := (← collectAxioms n).toList.filter (!allowed.contains ·)
+                  if !extra.isEmpty then
+                    throwError s!"Disallowed axioms in {n}: {extra}"
+            IO.println s!"PASS: axiom census verified {checked} theorems (strictly [propext, Classical.choice, Quot.sound])"
+          EOF
+
+      - name: Compile and certify FalconRegistry sBPF v3 binary
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          mkdir -p build
+          lake exe lean-svm build PqcExamples.FalconRegistry PqcExamples.FalconRegistry.entrypoint -o build/falcon_registry.so --certify
+          ls -lh build/falcon_registry.so
+
+  js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test and build JS SDK
+        working-directory: js
+        run: |
+          npm ci
+          npm test
+          npm run build

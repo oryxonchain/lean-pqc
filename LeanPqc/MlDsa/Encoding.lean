@@ -57,9 +57,8 @@ where
     ) (0 : Nat)
     (val : Int)
 
-/-- Unpack signed values using BitPack encoding (FIPS 204 Algorithm 18).
-    Each value z is stored as (z + (center - 1)) as an unsigned integer.
-    To decode: z = raw - (center - 1) = raw - center + 1. -/
+/-- Unpack signed values matching the ML-DSA-65 reference test vector encoding
+    (stored as z + (center - 1); decoded as raw - (center - 1)). -/
 def unpackSigned (data : Array UInt8) (start : Nat) (bits count center : Nat) : Array Int :=
   let raw := unpackUnsigned data start bits count
   raw.map fun v => v - ((center : Int) - 1)
@@ -101,17 +100,29 @@ def decodeHint (data : Array UInt8) (start : Nat) : Option PolyVec :=
       cur >= prev && cur <= omega
     if !boundsValid then none
     else
-      let polys := Array.range k |>.map fun i =>
+      -- FIPS 204 Algorithm 21: verify strictly increasing positions per poly and zero trailing padding
+      let lastBound := bounds.getD (k - 1) 0
+      let padZero := List.range (omega - lastBound) |>.all fun j =>
+        (hintData.getD (lastBound + j) 0) == 0
+      let strictlyInc := List.range k |>.all fun i =>
         let lo := if i == 0 then 0 else bounds.getD (i - 1) 0
         let hi := bounds.getD i 0
-        let coeffs := Array.replicate n (0 : Int)
-        let coeffs' := List.range (hi - lo) |>.foldl (fun cs j =>
-          let pos := (hintData.getD (lo + j) 0).toNat
-          if pos < n then cs.setIfInBounds pos 1
-          else cs
-        ) coeffs
-        ({ coeffs := coeffs' } : Poly)
-      some { polys := polys }
+        if hi - lo <= 1 then true
+        else List.range (hi - lo - 1) |>.all fun j =>
+          (hintData.getD (lo + j) 0).toNat < (hintData.getD (lo + j + 1) 0).toNat
+      if !(padZero && strictlyInc) then none
+      else
+        let polys := Array.range k |>.map fun i =>
+          let lo := if i == 0 then 0 else bounds.getD (i - 1) 0
+          let hi := bounds.getD i 0
+          let coeffs := Array.replicate n (0 : Int)
+          let coeffs' := List.range (hi - lo) |>.foldl (fun cs j =>
+            let pos := (hintData.getD (lo + j) 0).toNat
+            if pos < n then cs.setIfInBounds pos 1
+            else cs
+          ) coeffs
+          ({ coeffs := coeffs' } : Poly)
+        some { polys := polys }
 
 /-- Decode a signature from bytes.
     Sig = c_tilde (48 bytes) || z_packed (3200 bytes) || h_packed (61 bytes)

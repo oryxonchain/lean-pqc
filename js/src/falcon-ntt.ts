@@ -1,206 +1,168 @@
-export const Q = 12289;
-export const PSI = 10302;
-export const PSI_INV = 8974;
-export const N_INV = 12265;
-export const N = 512;
-
-// psi^i mod q for i=0..511
-export const PSI_POWERS: number[] = [
-  1, 10302, 3400, 3150, 8340, 6281, 5277, 9407, 12149, 7822, 3271, 1404, 12144, 5468, 10849, 10232,
-  7311, 10930, 9042, 64, 8011, 8687, 4976, 5333, 8736, 5925, 12176, 3329, 9048, 431, 3833, 3009,
-  5860, 6152, 3531, 922, 11336, 1105, 4096, 8855, 2963, 11239, 9509, 6099, 10530, 5057, 4143, 1489,
-  3006, 11821, 8241, 6370, 480, 4782, 9852, 453, 9275, 4075, 1426, 5297, 6534, 6415, 9377, 10314,
-  4134, 7083, 9273, 8049, 6915, 11286, 2143, 6142, 11112, 3789, 4414, 3728, 2731, 5241, 7205, 350,
-  5023, 10256, 8779, 6507, 10908, 3600, 11287, 156, 9542, 1973, 12129, 10695, 9005, 12138, 5101, 2738,
-  3621, 6427, 10111, 1958, 5067, 8851, 10911, 9928, 9198, 9606, 9984, 8527, 3382, 2049, 8585, 11026,
-  2625, 6950, 3186, 10542, 5791, 8076, 2422, 4774, 1170, 10120, 8653, 11089, 334, 12237, 5012, 7535,
-  8246, 8724, 5191, 8243, 2396, 7280, 11082, 1954, 726, 7540, 10600, 1146, 8652, 787, 9223, 9087,
-  8961, 1254, 2969, 11606, 5331, 421, 11414, 5876, 11227, 8775, 2166, 9597, 3289, 2505, 11899, 723,
-  1212, 400, 3985, 8210, 6522, 5681, 5444, 9381, 2366, 5445, 7394, 5766, 8595, 3445, 12047, 1583,
-  563, 11907, 9405, 3834, 1022, 9260, 9302, 11871, 7203, 4324, 10512, 3956, 4388, 6234, 354, 9364,
-  11567, 9090, 3000, 11454, 130, 12048, 11885, 3963, 2768, 5456, 10115, 6299, 6378, 9162, 7404, 10474,
-  5728, 10367, 9424, 2948, 4177, 7665, 8005, 8320, 9154, 11011, 7852, 5106, 5092, 8332, 9888, 2655,
-  8785, 6874, 6730, 10211, 12171, 975, 4337, 9259, 11289, 8471, 4053, 8273, 4231, 10968, 7270, 6374,
-  4821, 6093, 10163, 9235, 9821, 605, 2187, 4737, 955, 7210, 2704, 9734, 1428, 1323, 1045, 426,
-  1479, 10587, 2399, 1319, 8993, 11404, 1168, 1805, 1853, 4789, 8232, 11964, 6747, 1010, 8526, 5369,
-  10938, 5435, 2686, 8633, 1673, 6068, 10682, 10258, 4805, 1018, 4919, 7991, 11560, 10710, 3778, 1693,
-  3195, 4948, 11813, 11848, 3748, 12147, 11796, 8760, 7393, 7753, 5195, 295, 3707, 7591, 7575, 2500,
-  9545, 8301, 10040, 7856, 9447, 6403, 8643, 6381, 3201, 5315, 7635, 6170, 4632, 677, 6591, 3757,
-  6553, 5529, 243, 8719, 2837, 3532, 11224, 2447, 4255, 147, 2847, 8240, 8357, 9369, 1632, 1512,
-  6461, 3998, 6957, 1566, 9764, 3263, 5011, 9522, 4846, 5574, 9140, 1962, 9408, 10162, 11222, 6421,
-  9744, 6136, 10745, 7967, 10092, 2844, 1912, 10446, 12208, 1190, 7247, 2919, 355, 7377, 2678, 12240,
-  11340, 5446, 5407, 9166, 11745, 11785, 6039, 6860, 9970, 11767, 4938, 7105, 2426, 9115, 2481, 10431,
-  5146, 11635, 9153, 709, 4452, 1956, 9041, 2051, 4611, 5537, 8925, 11341, 3459, 8807, 27, 7796,
-  5777, 11316, 3978, 9830, 7300, 8209, 8509, 2281, 2294, 1041, 8374, 168, 10276, 5906, 773, 174,
-  10643, 1728, 7384, 1058, 11462, 8812, 2381, 218, 9238, 3860, 10805, 11637, 5179, 7509, 10752, 6347,
-  9314, 316, 11136, 5257, 12280, 5594, 6267, 8517, 10963, 4916, 1663, 1360, 1260, 3336, 7428, 11942,
-  1305, 12233, 671, 6224, 7935, 12231, 4645, 11713, 1635, 7840, 4372, 1159, 7399, 8120, 1017, 6906,
-  4591, 8410, 2370, 9786, 8705, 6077, 5088, 3991, 8577, 2344, 3, 6328, 10200, 9450, 442, 6554,
-  3542, 3643, 11869, 11177, 9813, 4212, 11854, 4115, 7969, 6118, 9644, 8212, 2548, 192, 11744, 1483,
-  2639, 3710, 1630, 5486, 11950, 9987, 2566, 1293, 11499, 9027, 5291, 6167, 10593, 2766, 9430, 3315,
-];
-
-// psi_inv^i mod q for i=0..511
-export const PSI_INV_POWERS: number[] = [
-  1, 8974, 2859, 9523, 1696, 6122, 6998, 3262, 790, 10996, 9723, 2302, 339, 6803, 10659, 8579,
-  9650, 10806, 545, 12097, 9741, 4077, 2645, 6171, 4320, 8174, 435, 8077, 2476, 1112, 420, 8646,
-  8747, 5735, 11847, 2839, 2089, 5961, 12286, 9945, 3712, 8298, 7201, 6212, 3584, 2503, 9919, 3879,
-  7698, 5383, 11272, 4169, 4890, 11130, 7917, 4449, 10654, 576, 7644, 58, 4354, 6065, 11618, 56,
-  10984, 347, 4861, 8953, 11029, 10929, 10626, 7373, 1326, 3772, 6022, 6695, 9, 7032, 1153, 11973,
-  2975, 5942, 1537, 4780, 7110, 652, 1484, 8429, 3051, 12071, 9908, 3477, 827, 11231, 4905, 10561,
-  1646, 12115, 11516, 6383, 2013, 12121, 3915, 11248, 9995, 10008, 3780, 4080, 4989, 2459, 8311, 973,
-  6512, 4493, 12262, 3482, 8830, 948, 3364, 6752, 7678, 10238, 3248, 10333, 7837, 11580, 3136, 654,
-  7143, 1858, 9808, 3174, 9863, 5184, 7351, 522, 2319, 5429, 6250, 504, 544, 3123, 6882, 6843,
-  949, 49, 9611, 4912, 11934, 9370, 5042, 11099, 81, 1843, 10377, 9445, 2197, 4322, 1544, 6153,
-  2545, 5868, 1067, 2127, 2881, 10327, 3149, 6715, 7443, 2767, 7278, 9026, 2525, 10723, 5332, 8291,
-  5828, 10777, 10657, 2920, 3932, 4049, 9442, 12142, 8034, 9842, 1065, 8757, 9452, 3570, 12046, 6760,
-  5736, 8532, 5698, 11612, 7657, 6119, 4654, 6974, 9088, 5908, 3646, 5886, 2842, 4433, 2249, 3988,
-  2744, 9789, 4714, 4698, 8582, 11994, 7094, 4536, 4896, 3529, 493, 142, 8541, 441, 476, 7341,
-  9094, 10596, 8511, 1579, 729, 4298, 7370, 11271, 7484, 2031, 1607, 6221, 10616, 3656, 9603, 6854,
-  1351, 6920, 3763, 11279, 5542, 325, 4057, 7500, 10436, 10484, 11121, 885, 3296, 10970, 9890, 1702,
-  10810, 11863, 11244, 10966, 10861, 2555, 9585, 5079, 11334, 7552, 10102, 11684, 2468, 3054, 2126, 6196,
-  7468, 5915, 5019, 1321, 8058, 4016, 8236, 3818, 1000, 3030, 7952, 11314, 118, 2078, 5559, 5415,
-  3504, 9634, 2401, 3957, 7197, 7183, 4437, 1278, 3135, 3969, 4284, 4624, 8112, 9341, 2865, 1922,
-  6561, 1815, 4885, 3127, 5911, 5990, 2174, 6833, 9521, 8326, 404, 241, 12159, 835, 9289, 3199,
-  722, 2925, 11935, 6055, 7901, 8333, 1777, 7965, 5086, 418, 2987, 3029, 11267, 8455, 2884, 382,
-  11726, 10706, 242, 8844, 3694, 6523, 4895, 6844, 9923, 2908, 6845, 6608, 5767, 4079, 8304, 11889,
-  11077, 11566, 390, 9784, 9000, 2692, 10123, 3514, 1062, 6413, 875, 11868, 6958, 683, 9320, 11035,
-  3328, 3202, 3066, 11502, 3637, 11143, 1689, 4749, 11563, 10335, 1207, 5009, 9893, 4046, 7098, 3565,
-  4043, 4754, 7277, 52, 11955, 1200, 3636, 2169, 11119, 7515, 9867, 4213, 6498, 1747, 9103, 5339,
-  9664, 1263, 3704, 10240, 8907, 3762, 2305, 2683, 3091, 2361, 1378, 3438, 7222, 10331, 2178, 5862,
-  8668, 9551, 7188, 151, 3284, 1594, 160, 10316, 2747, 12133, 1002, 8689, 1381, 5782, 3510, 2033,
-  7266, 11939, 5084, 7048, 9558, 8561, 7875, 8500, 1177, 6147, 10146, 1003, 5374, 4240, 3016, 5206,
-  8155, 1975, 2912, 5874, 5755, 6992, 10863, 8214, 3014, 11836, 2437, 7507, 11809, 5919, 4048, 468,
-  9283, 10800, 8146, 7232, 1759, 6190, 2780, 1050, 9326, 3434, 8193, 11184, 953, 11367, 8758, 6137,
-  6429, 9280, 8456, 11858, 3241, 8960, 113, 6364, 3553, 6956, 7313, 3602, 4278, 12225, 3247, 1359,
-  4978, 2057, 1440, 6821, 145, 10885, 9018, 4467, 140, 2882, 7012, 6008, 3949, 9139, 8889, 1987,
-];
-
 /**
- * Multiply two numbers mod q.
+ * Falcon-512 negacyclic NTT over Z_q[x]/(x^512 + 1), q = 12289.
+ *
+ * Uses Cooley-Tukey (forward) and Gentleman-Sande (inverse) butterflies
+ * with primitive 1024-th root of unity psi = 49 and bit-reversed twiddle
+ * factors ZETAS[k] = psi^bitrev9(k) mod q.
+ *
+ * Matches LeanPqc.Falcon.SvmVerify and blueshift-gg/solana-falcon512.
+ * Satisfies: nttInverse(mulNtt(nttForward(a), nttForward(b))) = a * b mod (x^512 + 1).
  */
-function mulmod(a: number, b: number, q: number): number {
-  // Use BigInt for intermediate to avoid overflow
-  return Number((BigInt(a) * BigInt(b)) % BigInt(q));
+
+export const Q = 12289;
+export const N = 512;
+export const PSI = 49;
+export const PSI_INV = 1254;   // 49^-1 mod 12289
+export const N_INV = 12265;    // 512^-1 mod 12289
+
+function powMod(base: number, exp: number, mod: number): number {
+  let result = 1;
+  let b = ((base % mod) + mod) % mod;
+  let e = exp;
+  while (e > 0) {
+    if (e & 1) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1;
+  }
+  return result;
+}
+
+function bitrev9(x: number): number {
+  let r = 0;
+  let v = x;
+  for (let i = 0; i < 9; i++) {
+    r = (r << 1) | (v & 1);
+    v >>= 1;
+  }
+  return r;
+}
+
+/** Precomputed forward twiddle factors: psi^bitrev9(k) mod q. */
+export const ZETAS: number[] = Array.from({ length: N }, (_, k) =>
+  powMod(PSI, bitrev9(k), Q)
+);
+
+/** Precomputed inverse twiddle factors: psi_inv^bitrev9(k) mod q. */
+export const INV_ZETAS: number[] = Array.from({ length: N }, (_, k) =>
+  powMod(PSI_INV, bitrev9(k), Q)
+);
+
+function normalizeCoeff(c: number): number {
+  return ((c % Q) + Q) % Q;
 }
 
 /**
- * Forward negacyclic NTT for Falcon-512.
- * Transforms polynomial coefficients into NTT domain.
- * Uses Cooley-Tukey butterfly with psi powers.
- *
- * Input: 512 coefficients in [0, q-1]
- * Output: 512 NTT-domain coefficients in [0, q-1]
+ * Forward negacyclic NTT (Cooley-Tukey butterfly, len = 256 down to 1).
+ * Input: 512 coefficients in Z_q.
+ * Output: 512 NTT-domain coefficients in [0, q-1].
  */
 export function nttForward(coeffs: number[]): number[] {
-  if (coeffs.length !== N) throw new Error(`Expected ${N} coefficients`);
-  const a = [...coeffs];
-
-  // Multiply by powers of psi (negacyclic twist)
-  for (let i = 0; i < N; i++) {
-    a[i] = mulmod(a[i], PSI_POWERS[i], Q);
-  }
-
-  // Standard Cooley-Tukey NTT (9 layers for n=512)
-  let m = 1;
-  for (let layer = 0; layer < 9; layer++) {
-    const halfM = m;
-    m *= 2;
-    // omega = psi^(2*512/m) = psi^(1024/m)
-    const omegaStep = 1024 / m;
-    for (let j = 0; j < N; j += m) {
-      for (let k = 0; k < halfM; k++) {
-        const w = PSI_POWERS[(k * omegaStep) % 512] ?? PSI_POWERS[((k * omegaStep) % 1024) < 512 ? (k * omegaStep) % 1024 : 0];
-        // Actually, we need psi^(2*k*512/m) which wraps around
-        // Use direct computation
-        const wIdx = (k * omegaStep) % 1024;
-        let omega: number;
-        if (wIdx < 512) {
-          omega = PSI_POWERS[wIdx];
-        } else {
-          // psi^(512+r) = -psi^r (since psi^512 = -1)
-          omega = Q - PSI_POWERS[wIdx - 512];
-        }
-        const u = a[j + k];
-        const v = mulmod(a[j + k + halfM], omega, Q);
-        a[j + k] = (u + v) % Q;
-        a[j + k + halfM] = (u + Q - v) % Q;
+  if (coeffs.length !== N) throw new Error(`Expected ${N} coefficients, got ${coeffs.length}`);
+  const r = coeffs.map(normalizeCoeff);
+  let k = 1;
+  for (let len = 256; len >= 1; len >>= 1) {
+    for (let start = 0; start < N; start += 2 * len) {
+      const z = ZETAS[k++];
+      for (let j = start; j < start + len; j++) {
+        const t = (r[j + len] * z) % Q;
+        r[j + len] = (r[j] + Q - t) % Q;
+        r[j] = (r[j] + t) % Q;
       }
     }
   }
-
-  return a;
+  return r;
 }
 
 /**
- * Inverse negacyclic NTT for Falcon-512.
- * Transforms NTT-domain coefficients back to polynomial domain.
+ * Unscaled inverse negacyclic NTT (Gentleman-Sande butterfly, len = 1 up to 256).
+ * Returns N * invNTT(f) mod q. Used when N_INV is pre-folded into the prepared PK.
+ */
+export function nttInverseUnscaled(coeffs: number[]): number[] {
+  if (coeffs.length !== N) throw new Error(`Expected ${N} coefficients, got ${coeffs.length}`);
+  const r = coeffs.map(normalizeCoeff);
+  for (let len = 1; len <= 256; len <<= 1) {
+    const kBase = N / (2 * len);
+    let groupIdx = 0;
+    for (let start = 0; start < N; start += 2 * len) {
+      const z = INV_ZETAS[kBase + groupIdx++];
+      for (let j = start; j < start + len; j++) {
+        const u = r[j];
+        const v = r[j + len];
+        r[j] = (u + v) % Q;
+        r[j + len] = ((u + Q - v) * z) % Q;
+      }
+    }
+  }
+  return r;
+}
+
+/**
+ * Full inverse negacyclic NTT (Gentleman-Sande butterfly + 1/N scaling).
+ * Input: 512 NTT-domain coefficients in Z_q.
+ * Output: 512 coefficient-domain values in [0, q-1].
  */
 export function nttInverse(coeffs: number[]): number[] {
-  if (coeffs.length !== N) throw new Error(`Expected ${N} coefficients`);
-  const a = [...coeffs];
-
-  // Standard Gentleman-Sande inverse NTT (9 layers)
-  let m = N;
-  for (let layer = 0; layer < 9; layer++) {
-    const halfM = m / 2;
-    const omegaStep = 1024 / m;
-    for (let j = 0; j < N; j += m) {
-      for (let k = 0; k < halfM; k++) {
-        const wIdx = (k * omegaStep) % 1024;
-        let omega: number;
-        if (wIdx < 512) {
-          omega = PSI_INV_POWERS[wIdx];
-        } else {
-          omega = Q - PSI_INV_POWERS[wIdx - 512];
-        }
-        const u = a[j + k];
-        const v = a[j + k + halfM];
-        a[j + k] = (u + v) % Q;
-        a[j + k + halfM] = mulmod((u + Q - v), omega, Q);
-      }
-    }
-    m = halfM;
-  }
-
-  // Scale by N^-1
+  const r = nttInverseUnscaled(coeffs);
   for (let i = 0; i < N; i++) {
-    a[i] = mulmod(a[i], N_INV, Q);
+    r[i] = (r[i] * N_INV) % Q;
   }
+  return r;
+}
 
-  // Multiply by psi_inv powers (undo negacyclic twist)
+/** Pointwise multiplication in NTT domain. */
+export function mulNtt(a: number[], b: number[]): number[] {
+  if (a.length !== N || b.length !== N) {
+    throw new Error(`Expected ${N} coefficients for both operands`);
+  }
+  const out = new Array<number>(N);
   for (let i = 0; i < N; i++) {
-    a[i] = mulmod(a[i], PSI_INV_POWERS[i], Q);
+    out[i] = (normalizeCoeff(a[i]) * normalizeCoeff(b[i])) % Q;
   }
-
-  return a;
+  return out;
 }
 
 /**
- * Prepare a Falcon-512 public key for on-chain storage.
- * Takes raw h polynomial (512 x u16) and returns NTT form (512 x u16).
- * The prepared key is what gets stored in the registry PDA.
+ * Prepare a Falcon-512 public key for on-chain storage in FalconRegistry.
+ * Computes NTT(h) * N_INV mod q so on-chain verification skips the final 1/N scaling loop.
  */
 export function preparePubkey(h: number[]): number[] {
-  return nttForward(h);
+  return nttForward(h).map((v) => (v * N_INV) % Q);
 }
 
 /**
- * Serialize prepared PK (512 x u16) to bytes (1024 bytes, little-endian u16).
+ * Serialize 512 coefficients (each in [0, q-1]) to 1024 bytes (little-endian u16).
  */
-export function serializePreparedPk(nttCoeffs: number[]): Uint8Array {
-  const bytes = new Uint8Array(1024);
-  for (let i = 0; i < 512; i++) {
-    bytes[i * 2] = nttCoeffs[i] & 0xFF;
-    bytes[i * 2 + 1] = (nttCoeffs[i] >> 8) & 0xFF;
+export function serializeCoeffs(coeffs: ArrayLike<number>): Uint8Array {
+  if (coeffs.length !== N) throw new Error(`Expected ${N} coefficients, got ${coeffs.length}`);
+  const bytes = new Uint8Array(N * 2);
+  for (let i = 0; i < N; i++) {
+    const v = coeffs[i];
+    if (!Number.isInteger(v) || v < 0 || v >= Q) {
+      throw new Error(`Coefficient ${i} out of range [0, ${Q - 1}]: ${v}`);
+    }
+    bytes[i * 2] = v & 0xFF;
+    bytes[i * 2 + 1] = (v >> 8) & 0xFF;
   }
   return bytes;
 }
 
+/** Serialize prepared PK (512 x u16) to 1024 bytes (little-endian u16). */
+export function serializePreparedPk(nttCoeffs: ArrayLike<number>): Uint8Array {
+  return serializeCoeffs(nttCoeffs);
+}
+
 /**
- * Serialize s1 polynomial (512 x u16) in NTT form to bytes.
+ * Serialize signature polynomial s1 in coefficient form (1024 bytes, u16 LE).
+ * Matches FalconRegistry on-chain verify instruction (which computes fwdNTT on-chain).
+ */
+export function serializeS1Coeff(s1: ArrayLike<number>): Uint8Array {
+  return serializeCoeffs(s1);
+}
+
+/**
+ * Serialize s1 polynomial in NTT form (1024 bytes, u16 LE).
+ * Kept for callers working directly in the NTT domain.
  */
 export function serializeS1Ntt(s1: number[]): Uint8Array {
-  const ntt = nttForward(s1);
-  return serializePreparedPk(ntt);
+  return serializeCoeffs(nttForward(s1));
 }

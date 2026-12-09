@@ -197,14 +197,17 @@ def verify (pk : PublicKey) (sig : Signature) (msg : Array UInt8) : Bool :=
     let wApprox := polyVecSub az ct1
     -- Step 6: w'_1 = UseHint(h, w'_approx)
     let w1 := useHintVec wApprox sig.h
-    -- Step 7: compute c_tilde' = H(mu || encode(w1))
-    -- mu = SHAKE-256(SHAKE-256(pk_bytes, 64) || msg, 64)
-    -- FIPS 204: pk_bytes is the full serialized public key
+    -- Step 7: compute c_tilde' = SHAKE-256(mu || encode(w1), 48) for ML-DSA-65 (lambda/4 = 48)
+    -- FIPS 204 Algorithm 3 (pure ML-DSA, empty context):
+    --   tr = SHAKE-256(pk_bytes, 64)
+    --   M' = 0x00 || 0x00 || msg  (domain sep = 0, ctx len = 0)
+    --   mu = SHAKE-256(tr || M', 64)
     let pkBytes := serializePK pk
     let pkHash := shake256 pkBytes 64
-    let mu := shake256 (pkHash ++ msg) 64
+    let msgPrime := #[0x00, 0x00] ++ msg
+    let mu := shake256 (pkHash ++ msgPrime) 64
     let w1Encoded := encodeW1 w1
-    let cTildeRecomputed := shake256 (mu ++ w1Encoded) 32
+    let cTildeRecomputed := shake256 (mu ++ w1Encoded) 48
     -- Step 8: check c_tilde == c_tilde'
     sig.cTilde == cTildeRecomputed
 

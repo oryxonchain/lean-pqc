@@ -1,10 +1,10 @@
 # lean-pqc
 
-Post-quantum signature verification for Solana. Lamport, WOTS+, Falcon-512, and NTT transforms.
+Post-quantum signature verification and Solana transaction builders for Lamport, WOTS+, and Falcon-512.
 
-Built from formally verified Lean 4 source ([oryxonchain/lean-pqc](https://github.com/oryxonchain/lean-pqc)). Zero sorry, zero custom axioms. JS outputs cross-verified against Lean kernel-checked `#eval` values.
+Built alongside the formally verified Lean 4 implementation ([oryxonchain/lean-pqc](https://github.com/oryxonchain/lean-pqc)). Zero sorry, zero native_decide, strictly `[propext, Classical.choice, Quot.sound]`. JS outputs are cross-verified against Lean `#eval` values.
 
-The on-chain Falcon-512 verifier compiles to an 11,840-byte Solana sBPF binary via [lean-svm](https://github.com/aeyakovenko/lean-svm), certified at all 3 compiler levels, zero heap allocation.
+The on-chain `FalconRegistry` program compiles to a 40,000-byte Solana sBPF v3 binary via [lean-svm](https://github.com/aeyakovenko/lean-svm), certified at all 3 compiler levels (lowering, optimization, refinement), with zero heap allocation.
 
 ## Install
 
@@ -12,81 +12,68 @@ The on-chain Falcon-512 verifier compiles to an 11,840-byte Solana sBPF binary v
 npm install lean-pqc
 ```
 
-## What's in the box
+## Schemes
 
-| Scheme | Sig size | PK size | Security | JS support |
+| Scheme | Sig size | PK size | Security (classical/quantum) | JS support |
 |---|---|---|---|---|
-| Lamport | 8,192 B | 16,384 B | 256/128-bit | keygen, sign, verify |
-| WOTS+ w=16 | 2,144 B | 2,144 B | 256/128-bit | keygen, sign, verify |
-| Falcon-512 | ~666 B | 897 B | 128/103-bit | verify, hashToPoint, NTT |
+| Lamport | 8,192 B | 16,384 B | 256 / 128-bit | keygen, sign, verify |
+| WOTS+ w=16 | 2,144 B | 2,144 B | 256 / 128-bit | keygen, sign, verify |
+| Falcon-512 | ~666 B (compressed) / 1,024 B (uncompressed s1) | 897 B (raw) / 1,024 B (prepared NTT) | 128 / 103-bit | verify, hashToPoint, CT/GS butterfly NTT |
 
 ## Falcon-512
 
 ```ts
-import { falcon, falconNtt } from 'lean-pqc'
-
-// Verify a Falcon-512 signature
-const valid = falcon.verify(publicKey, signature, message)
-
-// Prepare a public key for on-chain storage (NTT transform)
-const hCoeffs = [/* 512 u16 coefficients from decoded PK */]
-const prepared = falconNtt.preparePubkey(hCoeffs)
-const preparedBytes = falconNtt.serializePreparedPk(prepared)
-// preparedBytes is 1024 bytes, stored in the registry PDA
-
-// Prepare s1 for on-chain verification
-const s1NttBytes = falconNtt.serializeS1Ntt(s1Coeffs)
-```
-
-## Falcon Key Registry (on-chain)
-
-The FalconRegistry program stores prepared Falcon PKs on-chain so transactions reference a 32-byte PDA instead of the full key.
-
-```ts
 import {
+  falcon,
+  preparePubkey,
+  serializePreparedPk,
+  serializeS1Coeff,
+  buildRegistryMessage,
   buildRegistryRegisterInstruction,
   buildRegistryVerifyInstruction,
-} from 'lean-pqc'
+} from "lean-pqc";
 
-// Register: store prepared PK in PDA
-const registerIx = buildRegistryRegisterInstruction(preparedPkBytes)
+// Verify a Falcon-512 signature off-chain
+const valid = falcon.verify(publicKey, signature, message);
 
-// Verify: full Falcon-512 verification + transfer
-const verifyIx = buildRegistryVerifyInstruction(
-  amount,     // bigint, lamports to transfer
-  salt,       // Uint8Array, 40 bytes
-  message,    // Uint8Array, < 96 bytes
-  s1NttBytes  // Uint8Array, 1024 bytes (NTT form)
-)
+// Prepare a public key for on-chain FalconRegistry storage:
+// Computes NTT(h) * N_INV mod q (512 x u16 LE = 1024 bytes)
+const prepared = preparePubkey(hCoeffs);
+const preparedPkBytes = serializePreparedPk(prepared);
+
+// Register instruction (init-only, tag 0x00 + 1024 bytes)
+const registerIxData = buildRegistryRegisterInstruction(preparedPkBytes);
+
+// Construct the exact 144-byte domain-separated message signed off-chain:
+// progId(32) || registry(32) || nonce(8) || amount(8) || vault(32) || dest(32)
+const msg = buildRegistryMessage({ programId, registry, nonce, amount, vault, dest });
+
+// Serialize s1 in coefficient form (512 x u16 LE = 1024 bytes, each < 12289)
+const s1CoeffBytes = serializeS1Coeff(s1Coeffs);
+
+// Verify instruction (tag 0x01 + amount(8) + salt(40) + s1Coeff(1024) = 1073 bytes)
+const verifyIxData = buildRegistryVerifyInstruction(amount, salt, s1CoeffBytes);
 ```
 
-## Lamport
+## Lamport & WOTS+
 
 ```ts
-import { lamport } from 'lean-pqc'
+import { lamport, winternitz } from "lean-pqc";
 
-const sk = lamport.generatePrivateKey()
-const pk = lamport.derivePublicKey(sk)
-const sig = lamport.sign(sk, new Uint8Array([1, 2, 3]))
-lamport.verify(pk, sig, new Uint8Array([1, 2, 3])) // true
+const sk = lamport.generatePrivateKey();
+const pk = lamport.derivePublicKey(sk);
+const sig = lamport.sign(sk, new Uint8Array([1, 2, 3]));
+lamport.verify(pk, sig, new Uint8Array([1, 2, 3])); // true
+
+const wsk = winternitz.generatePrivateKey();
+const wpk = winternitz.derivePublicKey(wsk);
+const wsig = winternitz.sign(wsk, new Uint8Array([1, 2, 3]));
+winternitz.verify(wpk, wsig, new Uint8Array([1, 2, 3])); // true
 ```
 
-## WOTS+
+## Tests
 
-```ts
-import { winternitz } from 'lean-pqc'
-
-const sk = winternitz.generatePrivateKey()
-const pk = winternitz.derivePublicKey(sk)
-const sig = winternitz.sign(sk, new Uint8Array([1, 2, 3]))
-winternitz.verify(pk, sig, new Uint8Array([1, 2, 3])) // true
-```
-
-3.8x smaller signatures than Lamport, same security level.
-
-## Cross-verification
-
-JS implementations produce identical outputs to Lean `#eval` for the same inputs. 59 tests, 0 failures.
+51 tests, 0 failures (including dense negacyclic NTT convolution vs schoolbook multiplication, pre-folded N_INV unscaled inverse NTT, FIPS 206 Golomb-Rice round-trip, and Lean cross-verification).
 
 ```
 cd js && npm test
