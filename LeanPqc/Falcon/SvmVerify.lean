@@ -29,13 +29,11 @@ def nInvVal : UInt64 := 12265
 /-! ### Coefficient access (u16 in byte buffer) -/
 
 @[inline] def ldC (p : Ptr) (i : UInt64) : SolanaM UInt64 := do
-  let lo ← loadU8 p (i * 2)
-  let hi ← loadU8 p (i * 2 + 1)
-  SolanaM.pure (lo.toUInt64 ||| (hi.toUInt64 <<< 8))
+  let v ← loadU16 p (i * 2)
+  SolanaM.pure v.toUInt64
 
 @[inline] def svC (p : Ptr) (i : UInt64) (v : UInt64) : SolanaM Unit := do
-  storeU8 p (i * 2) (v &&& 0xFF).toUInt8
-  storeU8 p (i * 2 + 1) ((v >>> 8) &&& 0xFF).toUInt8
+  storeU16 p (i * 2) v.toUInt16
 
 /-! ### SHAKE-256 absorb -/
 
