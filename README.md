@@ -2,7 +2,7 @@
 
 Formally verified post-quantum signature verification for Solana, written in Lean 4 and compiled to certified sBPF v3 via [lean-svm](https://github.com/aeyakovenko/lean-svm) (pinned at `de0effd`).
 
-Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`306` total) is checked strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
+Zero `sorry`. Zero `native_decide`. Zero `partial def`. Every theorem (`330+` total) is checked strictly within `[propext, Classical.choice, Quot.sound]` via `Lean.collectAxioms`.
 
 > Experimental research software. Not externally audited. Do not custody production funds without an independent security audit.
 
@@ -78,6 +78,19 @@ progId(32) || registry(32) || nonce(8 LE) || amount(8 LE) || vault(32) || dest(3
 6. Merged Radix-4 unscaled inverse NTT (`len=4+8`, `16+32`, `64+128`) with kernel-proved lazy `u0 + 2*q - u2` reduction.
 7. 64-bit vectorized final inverse NTT level `len=256` (`z = 1479`) + kernel-proved lazy `(c0 + 2*q - (uu + vu)) % q` subtraction + `||s0||^2` norm check against `beta^2 = 34034726`.
 
+## Two-Tier Hash-Based Vault (`PqcExamples.SphincsRegistry` v0.1.0)
+
+`SphincsRegistry` is a pure-Lean 4, zero-lattice-assumption hash-based post-quantum key registry and two-way bound vault using Solana's native `sol_sha256` syscall (`LeanSVM.sha256`) with FIPS 205 SHA2 tweakable hashing (`T_l` + `ADRS^c`):
+
+- **Mainnet program**: [`GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV`](https://solscan.io/account/GoraGqyuFAqDQaYbFrXALSK3Drw9M9ZdSrejau13VzNV)
+- **Certified sBPF v3 ELF**: `19,920 bytes` (`2,400` instructions, `1,040 bytes` peak stack, `0 bytes` heap allocation, `lean-svm --certify` 101 verified opt steps)
+- **Tier 1 (Hot Spend Key, Nonce-Bound XMSS, `h` in `{8, 12, 16}`)**:
+  - `h=16` (`65,536` leaves = 64k spends): **`816 B` sig**, **`50,904 CU`** live on mainnet in a **`1,095 B` single legacy TX** (no `ComputeBudget`).
+  - Final leaf (`2^h - 1`, e.g. `65,535`) is strictly reserved on-chain for **`0x02 RotateByLeaf`** (`58,019 CU`, `1,057 B` legacy TX) so automated bots can never exhaust their last leaf on a spend and lose single-TX self-rotation.
+- **Tier 2 (Cold Recovery & Asset Storage Key, Stateless `SLH-DSA-128-q64`)**:
+  - Scaled FIPS 205 SPHINCS+ (`n=16, w=16, d=1, h=8, k=11, a=13`, `3,168 B` sig, 132.7-bit PQ up to `64` stateless uses strictly enforced on-chain via `recovery_nonce < 64`).
+  - Permissionless relayable (no hot Ed25519 signer required): **`0x04 RotateByRecoveryStaged`** (`79,075 CU` live on mainnet) rotates both `spend_pk` and `authority`; **`0x06 RecoverTransferStaged`** (`79,195 CU` live on mainnet) authorizes direct cold vault transfers. Single-TX Solana v1 inline paths (`0x05`, `0x07`) are also compiled into the same `19.9 KB` binary.
+
 ## Proof scope and TCB
 
 We separate what is proved in the Lean 4 kernel from what sits in the Trusted Computing Base (TCB):
@@ -95,10 +108,11 @@ We separate what is proved in the Lean 4 kernel from what sits in the Trusted Co
 | Scheme | Standard | Sig | PK | Status |
 |---|---|---|---|---|
 | Falcon-512 | FIPS 206 / SolFalcon | ~666 B compressed / 1,024 B `s1` | 897 B raw / 1,024 B prepared NTT | Live on mainnet (`0x01`/`0x02` FIPS 206 + `0x03`/`0x04` SolFalcon `< 100k CU`) |
+| XMSS + `SLH-DSA-128-q64` | FIPS 205 SHA2 (`sol_sha256`) | `688-816 B` hot / `3,168 B` cold | `32 B` each | Live on mainnet (`GoraGqyu...VzNV`, `46k-58k CU` 64k-spend XMSS, `79k CU` stateless cold recovery) |
+| SPHINCS+-128f | FIPS 205 | 17,088 B | 32 B | Complete off-chain FIPS 205 verifier, passes official `pqcrypto` vector |
 | Lamport | - | 8,192 B | 16,384 B | Complete, proved (off-chain + reference vault) |
 | WOTS+ w=16 | - | 2,144 B | 2,144 B | Complete, proved (off-chain) |
 | ML-DSA-65 | FIPS 204 | 3,309 B | 1,952 B | Component tests pass, needs 7-layer NTT for e2e |
-| SPHINCS+-128f | FIPS 205 | 17,088 B | 32 B | SHA2 tweakable hash + MGF1 implemented, needs NIST vector validation |
 
 ## JavaScript SDK
 
@@ -155,11 +169,11 @@ const verifySolCompressedIx = buildRegistryVerifySolFalconCompressedIx({
 });
 ```
 
-57 tests, 0 failures (including dense negacyclic NTT convolution against schoolbook multiplication, pre-folded `N_inv` unscaled inverse NTT, FIPS 206 Golomb-Rice encoding/decoding, `hashToPointKeccakCtr` SolFalcon XOF, v0.9.0 instruction builders `0x00`..`0x04`, and Lean `#eval` cross-verification).
+61 tests, 0 failures (including dense negacyclic NTT convolution against schoolbook multiplication, pre-folded `N_inv` unscaled inverse NTT, FIPS 206 Golomb-Rice encoding/decoding, `hashToPointKeccakCtr` SolFalcon XOF, `FalconRegistry` `0x00`..`0x04` builders, `SphincsRegistry` XMSS `h=8`/`h=12`/`h=16` + stateless `SLH-DSA-128-q64` sign/verify/instruction builders, and Lean `#eval` cross-verification).
 
 ## Verified builds
 
-Reproducible on-chain verification uses [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify), which wraps `cargo-build-sbf` inside Docker (`ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-3`) to run `lake exe lean-svm build ... --certify` so `solana-verify` and OtterSec can verify pure-Lean sBPF binaries on Solscan.
+Reproducible on-chain verification uses [lean-svm-verify](https://github.com/oryxonchain/lean-svm-verify), which wraps `cargo-build-sbf` inside Docker (`ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-5`) to run `lake exe lean-svm build ... --certify` for both `falcon_registry` and `sphincs_registry` so `solana-verify` and OtterSec can verify pure-Lean sBPF binaries on Solscan.
 
 ## Roadmap
 
@@ -176,6 +190,7 @@ Requires Lean `v4.36.0` (see `lean-toolchain`).
 lake update
 lake build LeanPqc PqcExamples
 lake exe lean-svm build PqcExamples.FalconRegistry PqcExamples.FalconRegistry.entrypoint -o build/falcon_registry.so --certify
+lake exe lean-svm build PqcExamples.SphincsRegistry PqcExamples.SphincsRegistry.entrypoint -o build/sphincs_registry.so --certify
 ```
 
 ## License

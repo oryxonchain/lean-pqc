@@ -1,12 +1,12 @@
 # Multi-program lean-svm-verify configuration for oryxonchain/lean-pqc
 # Both programs compile from pure Lean 4 via `lean-svm --certify` inside
-# `ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-4`.
+# `ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-5`.
 
 [build]
 lean_version = "v4.36.0"
 lean_project = "."
 certify = true
-base_image = "ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-4"
+base_image = "ghcr.io/oryxonchain/lean-svm-builder:v4.36.0-5"
 
 [[program]]
 output_name = "falcon_registry"
